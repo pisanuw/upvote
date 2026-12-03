@@ -14,8 +14,9 @@
 # the Supabase admin workflow would (as-runner.mjs: one query, only the
 # returned rows), in the release order, with the refusals, the pre-check's
 # blind spots, the post-check's failures, the moves under steady traffic
-# (live-check.mjs), and the app's database calls with the clients before
-# and after. Any unexpected result stops it with exit 1.
+# (live-check.mjs), a read-only file's connection left open (linger.mjs),
+# and the app's database calls with the clients before and after. Any
+# unexpected result stops it with exit 1.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -40,25 +41,37 @@ OUT="$SIM/out.txt"
 step() { printf '\n=== %s ===\n' "$*"; }
 # run <file>: as the admin workflow shows it.
 run() { node "$HERE/as-runner.mjs" "$URL" "$MOVE/$1"; }
-# expect <regex> <command...>: the command succeeds and its output matches.
+# expect <regex>... -- <command...>: the command succeeds and every regex
+# matches a line of its output (one regex per row that must be there).
 expect() {
-  local pattern=$1; shift
+  local patterns=() p
+  while [ "$1" != "--" ]; do patterns+=("$1"); shift; done
+  shift
   if ! "$@" > "$OUT" 2>&1; then cat "$OUT"; echo "UNEXPECTED: it failed"; exit 1; fi
-  if ! grep -Eq -- "$pattern" "$OUT"; then cat "$OUT"; echo "UNEXPECTED: no line matches /$pattern/"; exit 1; fi
-  grep -E -- "$pattern" "$OUT" | cut -c1-230
+  for p in "${patterns[@]}"; do
+    if ! grep -Eq -- "$p" "$OUT"; then cat "$OUT"; echo "UNEXPECTED: no line matches /$p/"; exit 1; fi
+    grep -E -- "$p" "$OUT" | head -1 | cut -c1-230
+  done
 }
-# expect_fail <regex> <command...>: the command fails, its output matches,
-# and an error message fits in the workflow's 300 characters.
+# expect_fail <regex>... -- <command...>: the command fails, every regex
+# matches a line of its output, and an error message fits in the
+# workflow's 300 characters.
 expect_fail() {
-  local pattern=$1; shift
+  local patterns=() p n
+  while [ "$1" != "--" ]; do patterns+=("$1"); shift; done
+  shift
   if "$@" > "$OUT" 2>&1; then cat "$OUT"; echo "UNEXPECTED: it worked"; exit 1; fi
-  if ! grep -Eq -- "$pattern" "$OUT"; then cat "$OUT"; echo "UNEXPECTED: failed, but no line matches /$pattern/"; exit 1; fi
-  local n
+  for p in "${patterns[@]}"; do
+    if ! grep -Eq -- "$p" "$OUT"; then cat "$OUT"; echo "UNEXPECTED: failed, but no line matches /$p/"; exit 1; fi
+    grep -E -- "$p" "$OUT" | head -1 | cut -c1-230
+  done
   n=$(grep -Eo 'ERROR \(([0-9]+) characters\)' "$OUT" | grep -Eo '[0-9]+' | head -1 || true)
   if [ -n "$n" ] && [ "$n" -ge 300 ]; then cat "$OUT"; echo "UNEXPECTED: error of $n characters"; exit 1; fi
-  grep -E -- "$pattern" "$OUT" | head -2 | cut -c1-230
   echo "(failed, as it should)"
 }
+# The pre-check's verdict on this young local database: WARN for the short
+# statistics window, and nothing else (the $ anchors it).
+ONLY_WINDOW='verdict \| WARN \| go on only if the owner accepts: statistics cover 0 day\(s\) \(since [0-9T:Z-]+\); 7 wanted$'
 counts() {
   "${APP[@]}" -At -c "select string_agg(n.nspname || '.' || c.relname || '=' ||
       (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', n.nspname, c.relname), false, true, '')))[1]::text, ' ' order by c.relname)
@@ -104,6 +117,8 @@ SQL
 "${ADMIN[@]}" -d postgres -c "set client_min_messages = warning" -c "drop database if exists $DB" -c "create database $DB" -c "grant all on database $DB to postgres"
 if ! "${ADMIN[@]}" -d "$DB" -f "$HERE/supabase-sim.sql" > "$SIM/setup.log" 2>&1; then cat "$SIM/setup.log"; exit 1; fi
 "${ADMIN[@]}" -d "$DB" -Atc "select 'pg_stat_statements ' || extversion from pg_extension where extname = 'pg_stat_statements'"
+# Fresh statistics: an earlier run on this cluster leaves its own behind.
+"${ADMIN[@]}" -d "$DB" -c "select extensions.pg_stat_statements_reset()" > /dev/null
 
 step "Before the move: prisma db push of the schema without app_upvoteme, as postgres"
 sed '/@@schema(/d; /^  schemas  = /d; /^\/\/ /d' "$ROOT/prisma/schema.prisma" > "$SIM/before.prisma"
@@ -116,65 +131,80 @@ counts
 
 step "1. precheck.sql"
 run precheck.sql
-expect 'verdict \| GO' run precheck.sql > /dev/null
+expect "$ONLY_WINDOW" 'same names elsewhere \| none$' 'schema app_upvoteme \| does not exist yet$' -- run precheck.sql
 
 step "The app before the move: old client works, new client cannot (no app_upvoteme yet)"
 app before
-expect_fail 'app_upvoteme\.User` does not exist' app after
+expect_fail 'app_upvoteme\.User` does not exist' -- app after
 
 step "migrate.sql refuses, changing nothing, when ..."
 echo "... a function elsewhere names a table:"
 "${APP[@]}" -c "create function wcv.peek() returns bigint language sql as \$\$ select count(*) from public.\"Topic\" \$\$"
-expect_fail 'STOP, nothing changed .*functions name them: wcv.peek' run migrate.sql
+expect_fail 'STOP, nothing changed .*functions name them: wcv.peek' -- run migrate.sql
 "${APP[@]}" -c "drop function wcv.peek()"
 echo "... another app's table has a foreign key to User:"
 "${APP[@]}" -c "create table wcv.links (user_id text references public.\"User\"(id))"
-expect_fail 'STOP, nothing changed .*foreign keys cross the boundary' run migrate.sql
+expect_fail 'STOP, nothing changed .*foreign keys cross the boundary' -- run migrate.sql
 "${APP[@]}" -c "drop table wcv.links"
 echo "... a column differs from prisma/schema.prisma:"
 "${APP[@]}" -c "alter table public.\"Vote\" alter column value type bigint"
-expect_fail 'STOP, nothing changed .*Vote: columns missing or of another type: value' run migrate.sql
+expect_fail 'STOP, nothing changed .*Vote: columns missing or of another type: value' -- run migrate.sql
 "${APP[@]}" -c "alter table public.\"Vote\" alter column value type integer"
 echo "... another role has a grant (the app might connect as it); the pre-check says STOP too:"
 "${APP[@]}" -c "grant select on public.\"Topic\" to other_app"
-expect_fail 'STOP, nothing changed .*other roles have grants \(other_app\)' run migrate.sql
-expect 'verdict \| STOP \| .*other roles have grants \(other_app\)' run precheck.sql
+expect_fail 'STOP, nothing changed .*other roles have grants \(other_app\)' -- run migrate.sql
+expect 'verdict \| STOP \| .*other roles have grants \(other_app\)' -- run precheck.sql
 "${APP[@]}" -c "revoke select on public.\"Topic\" from other_app"
 echo "... a policy is on one of the eight; the pre-check says STOP too:"
 "${APP[@]}" -c "create policy someone_elses on public.\"Topic\" for select to anon using (true)"
-expect_fail 'STOP, nothing changed .*policies on Topic' run migrate.sql
-expect 'verdict \| STOP \| .*policies on Topic' run precheck.sql
+expect_fail 'STOP, nothing changed .*policies on Topic' -- run migrate.sql
+expect 'verdict \| STOP \| .*policies on Topic' -- run precheck.sql
 "${APP[@]}" -c "drop policy someone_elses on public.\"Topic\""
 echo "... a trigger is on one of the eight; the pre-check says STOP too:"
 "${APP[@]}" -c "create function wcv.noop() returns trigger language plpgsql as \$\$ begin return new; end \$\$" \
   -c "create trigger noop before insert on public.\"Vote\" for each row execute function wcv.noop()"
-expect_fail 'STOP, nothing changed .*triggers on Vote.noop' run migrate.sql
-expect 'verdict \| STOP \| .*triggers on the eight: Vote.noop' run precheck.sql
+expect_fail 'STOP, nothing changed .*triggers on Vote.noop' -- run migrate.sql
+expect 'verdict \| STOP \| .*triggers on the eight: Vote.noop' -- run precheck.sql
 "${APP[@]}" -c "drop trigger noop on public.\"Vote\"" -c "drop function wcv.noop()"
 echo "... the app holds a lock through all 10 tries (0.8 s each, 0.1 to 0.5 s apart):"
 "${APP[@]}" -c "begin; lock table public.\"Vote\" in access share mode; select pg_sleep(16); commit;" > /dev/null &
 LOCKER=$!
 sleep 0.5
-expect_fail 'migrate.sql: no lock on Vote within 800 ms, 10 tries .*nothing changed, run it again' run migrate.sql
+expect_fail 'migrate.sql: no lock on Vote within 800 ms, 10 tries .*nothing changed, run it again' -- run migrate.sql
 wait "$LOCKER"
-expect '^no app_upvoteme$' "${APP[@]}" -At -c "select coalesce((select nspname from pg_namespace where nspname = 'app_upvoteme'), 'no app_upvoteme')"
+expect '^no app_upvoteme$' -- "${APP[@]}" -At -c "select coalesce((select nspname from pg_namespace where nspname = 'app_upvoteme'), 'no app_upvoteme')"
 counts
 
-step "precheck.sql says STOP when the statistics show Data API use, or cannot show it"
-echo "... a Data API role read a table:"
-"${APP[@]}" -c "set role anon" -c "select count(*) from public.\"Topic\"" > /dev/null
-expect 'verdict \| STOP \| 1 Data API statement\(s\) used them' run precheck.sql
-echo "... the statistics were just reset (no statement by the app since):"
+step "precheck.sql reads the Data API evidence, and says STOP or WARN when it is missing or partial"
+echo "... the statistics were just reset (no statement by the app since): STOP"
 "${ADMIN[@]}" -d "$DB" -c "select extensions.pg_stat_statements_reset()" > /dev/null
-expect 'statements on them by the owner \| postgres: 0 \(no evidence\)|verdict \| STOP \| no statement on the eight by postgres recorded since' run precheck.sql
-echo "... the app's traffic is back:"
+expect 'statements on them by the owner \| postgres: 0 \(no evidence\)$' \
+  'verdict \| STOP \| no statement on the eight by postgres recorded since' -- run precheck.sql
+echo "... the app's traffic is back: WARN for the short window only"
 app before > /dev/null
-expect 'statements on them by the owner \| postgres: [1-9]|verdict \| GO' run precheck.sql
-echo "... postgres may not read other roles' statements (no pg_read_all_stats):"
+expect 'statements on them by the owner \| postgres: [1-9]' 'Data API statements \| 0$' "$ONLY_WINDOW" -- run precheck.sql
+echo "... a Data API role read another schema's table of the same name: not counted"
+"${APP[@]}" -c "create table wcv.\"Session\" (id int)" -c "grant usage on schema wcv to anon" -c "grant select on wcv.\"Session\" to anon"
+"${APP[@]}" -c "set role anon" -c "select count(*) from wcv.\"Session\"" > /dev/null
+expect 'same names elsewhere \| wcv.Session \(r\)$' 'Data API statements \| 0$' "$ONLY_WINDOW" -- run precheck.sql
+"${APP[@]}" -c "drop table wcv.\"Session\"" -c "revoke usage on schema wcv from anon"
+echo "... a Data API role made a GraphQL call (which names no table): WARN"
+"${ADMIN[@]}" -d "$DB" -c "create schema graphql" -c "create function graphql.resolve(q text) returns int language sql as 'select 1'" \
+  -c "grant usage on schema graphql to anon" -c "grant execute on function graphql.resolve(text) to anon"
+"${APP[@]}" -c "set role anon" -c "select graphql.resolve('{ topicCollection { edges { node { id } } } }')" > /dev/null
+expect 'GraphQL statements by Data API roles \| 1 ' \
+  'verdict \| WARN \| go on only if the owner accepts: statistics cover 0 day.* \| 1 GraphQL statement\(s\) by Data API roles' -- run precheck.sql
+echo "... a Data API role read one of the eight: STOP"
+"${APP[@]}" -c "set role anon" -c "select count(*) from public.\"Topic\"" > /dev/null
+expect 'Data API statements \| 1$' 'verdict \| STOP \| 1 Data API statement\(s\) used them$' -- run precheck.sql
+echo "... postgres may not read other roles' statements (no pg_read_all_stats): STOP"
+"${ADMIN[@]}" -d "$DB" -c "select extensions.pg_stat_statements_reset()" -c "drop schema graphql cascade" > /dev/null
+app before > /dev/null
 "${ADMIN[@]}" -d "$DB" -c "revoke pg_read_all_stats from postgres"
-expect "Data API statements \| could not read|verdict \| STOP \| cannot read other roles' statements" run precheck.sql
+expect 'Data API statements \| could not read$' "verdict \| STOP \| cannot read other roles' statements" -- run precheck.sql
 "${ADMIN[@]}" -d "$DB" -c "grant pg_read_all_stats to postgres"
-expect 'verdict \| GO' run precheck.sql
+expect "$ONLY_WINDOW" -- run precheck.sql
+echo "(Evicted entries, pg_stat_statements.max: needs a cluster started with a small max; tested by hand, see the report.)"
 
 step "migrate.sql and rollback.sql under steady traffic from the live (old) version, $LIVE_ROUNDS times each"
 for i in $(seq 1 "$LIVE_ROUNDS"); do
@@ -183,14 +213,20 @@ for i in $(seq 1 "$LIVE_ROUNDS"); do
 done
 counts
 
-step "2. migrate.sql"
-expect 'result \| moved 8 table\(s\) now|view in public: yes' run migrate.sql
+step "2. migrate.sql, while a pre-check's connection stays open (it ends itself after 5 s idle)"
+node "$HERE/linger.mjs" "$URL" "$MOVE/precheck.sql" 8000 > "$SIM/linger.txt" &
+LINGER=$!
+sleep 1
+expect 'result \| moved 8 table\(s\) now .*views created 8; grants revoked on 0; owner postgres; locks in [0-9]+ ms on try [0-9]+' \
+  'Vote \| app_upvoteme, 6 row\(s\), RLS on, 0 polic\(ies\), grants \{postgres=arwdDxt/postgres\}, view in public: yes$' -- run migrate.sql
+wait "$LINGER"
+expect 'linger precheck.sql: ended by the server' -- cat "$SIM/linger.txt"
 echo "... again, while the app has a write transaction open: no lock taken, done at once"
 "${APP[@]}" -c "begin; lock table app_upvoteme.\"Vote\" in row exclusive mode; lock table app_upvoteme.\"Topic\" in row exclusive mode; select pg_sleep(3); commit;" > /dev/null &
 LOCKER=$!
 sleep 0.5
 START=$(date +%s%N)
-expect 'result \| moved 0 table\(s\) now; 8 already in app_upvoteme; views created 0' run migrate.sql
+expect 'result \| moved 0 table\(s\) now; 8 already in app_upvoteme; views created 0; grants revoked on 0; owner postgres; no lock needed$' -- run migrate.sql
 MS=$(( ($(date +%s%N) - START) / 1000000 ))
 echo "took $MS ms"
 [ "$MS" -lt 1500 ] || { echo "UNEXPECTED: the no-op run waited"; exit 1; }
@@ -198,19 +234,19 @@ wait "$LOCKER"
 
 step "3. postcheck.sql (views still in public)"
 run postcheck.sql
-expect 'verdict \| PASS' run postcheck.sql > /dev/null
+expect 'reads as anon and authenticated \| passed: 32 read\(s\)' 'views the move left in public \| 8 of 8' 'verdict \| PASS' -- run postcheck.sql
 echo "... fails on a deliberate table grant to anon:"
 "${APP[@]}" -c "grant select on app_upvoteme.\"Topic\" to anon"
-expect 'Data API access: anon|verdict \| FAIL \| 1 table\(s\) with anon access' run postcheck.sql
+expect 'Topic \| app_upvoteme, .*Data API access: anon,' 'verdict \| FAIL \| 1 table\(s\) with anon access$' -- run postcheck.sql
 echo "... and, with usage on the schema too, the read as anon goes through:"
 "${APP[@]}" -c "grant usage on schema app_upvoteme to anon"
-expect_fail 'postcheck.sql FAIL: anon can read app_upvoteme."Topic"' run postcheck.sql
+expect_fail 'postcheck.sql FAIL: anon can read app_upvoteme."Topic"' -- run postcheck.sql
 "${APP[@]}" -c "revoke usage on schema app_upvoteme from anon" -c "revoke select on app_upvoteme.\"Topic\" from anon"
 echo "... fails, not 'refused', when postgres may not SET ROLE anon:"
 "${ADMIN[@]}" -d "$DB" -c "grant anon to postgres with set false"
-expect 'reads as anon and authenticated \| not run: postgres may not SET ROLE anon|verdict \| FAIL \| access test not run' run postcheck.sql
+expect 'reads as anon and authenticated \| not run: postgres may not SET ROLE anon$' 'verdict \| FAIL \| access test not run' -- run postcheck.sql
 "${ADMIN[@]}" -d "$DB" -c "grant anon to postgres with set true"
-expect 'reads as anon and authenticated \| passed: 32 read|verdict \| PASS' run postcheck.sql
+expect 'reads as anon and authenticated \| passed: 32 read\(s\)' 'verdict \| PASS' -- run postcheck.sql
 
 step "Between migrate and deploy: the live (old) client works through the views; the new client works"
 app before
@@ -218,34 +254,49 @@ app after
 
 step "4. cleanup.sql under traffic from the new version"
 live after cleanup.sql '"sql":"ok: result \| dropped 8 view'
-expect 'reads as anon and authenticated \| passed: 16|views the move left in public \| 0 of 8|verdict \| PASS' run postcheck.sql
+expect 'reads as anon and authenticated \| passed: 16 read\(s\)' 'views the move left in public \| 0 of 8' 'verdict \| PASS' -- run postcheck.sql
 echo "... the new client works, the old one no longer does"
 app after
-expect_fail 'public\.User` does not exist' app before
+expect_fail 'public\.User` does not exist' -- app before
 counts
 
 step "Rollback after cleanup, without a gap: migrate.sql brings the views back, the old version works, then rollback.sql"
-expect 'result \| moved 0 table\(s\) now; 8 already in app_upvoteme; views created 8' run migrate.sql
+expect 'result \| moved 0 table\(s\) now; 8 already in app_upvoteme; views created 8; .*no lock needed$' -- run migrate.sql
 app before
-expect 'result \| moved 8 table\(s\) back to public|schema app_upvoteme dropped' run rollback.sql
-expect 'verdict \| GO' run precheck.sql
+expect 'result \| moved 8 table\(s\) back to public .*; dropped 8 view\(s\); schema app_upvoteme dropped$' -- run rollback.sql
+expect "$ONLY_WINDOW" 'Vote \| public, 6 row\(s\)' -- run precheck.sql
 app before
 counts
 
-step "migrate.sql, then rollback.sql while the views are there, then rollback.sql again (no-op)"
-expect 'result \| moved 8 table\(s\) now' run migrate.sql
-expect 'result \| moved 8 table\(s\) back to public .*dropped 8 view' run rollback.sql
-expect 'result \| moved 0 table\(s\) back to public; dropped 0 view' run rollback.sql
-expect 'verdict \| GO' run precheck.sql
+step "migrate.sql; rollback.sql while a post-check's connection stays open and the views are there; rollback.sql again (no-op)"
+expect 'result \| moved 8 table\(s\) now' -- run migrate.sql
+node "$HERE/linger.mjs" "$URL" "$MOVE/postcheck.sql" 8000 > "$SIM/linger.txt" &
+LINGER=$!
+sleep 1
+expect 'result \| moved 8 table\(s\) back to public .*; dropped 8 view\(s\); schema app_upvoteme dropped$' -- run rollback.sql
+wait "$LINGER"
+expect 'linger postcheck.sql: ended by the server' -- cat "$SIM/linger.txt"
+expect 'result \| moved 0 table\(s\) back to public; dropped 0 view\(s\); schema app_upvoteme absent$' -- run rollback.sql
+expect "$ONLY_WINDOW" -- run precheck.sql
 
-step "Final: migrate.sql, cleanup.sql, postcheck.sql"
-expect 'result \| moved 8 table\(s\) now' run migrate.sql
-expect 'result \| dropped 8 view' run cleanup.sql
-expect 'table \| (Account|Attachment|Comment|Session|Topic|User|VerificationToken|Vote) \||verdict \| PASS' run postcheck.sql
+step "Final: migrate.sql; cleanup.sql while the new version holds a write lock on a table (cleanup locks views only)"
+expect 'result \| moved 8 table\(s\) now' -- run migrate.sql
+"${APP[@]}" -c "begin; lock table app_upvoteme.\"Comment\" in row exclusive mode; lock table app_upvoteme.\"Vote\" in row exclusive mode; select pg_sleep(3); commit;" > /dev/null &
+LOCKER=$!
+sleep 0.5
+START=$(date +%s%N)
+expect 'result \| dropped 8 view\(s\) in public .*; 8 of 8 tables in app_upvoteme$' -- run cleanup.sql
+MS=$(( ($(date +%s%N) - START) / 1000000 ))
+echo "took $MS ms"
+[ "$MS" -lt 1500 ] || { echo "UNEXPECTED: cleanup waited for the tables"; exit 1; }
+wait "$LOCKER"
+expect 'table \| Account \| app_upvoteme, 2 row\(s\), RLS on, 0 polic\(ies\), Data API access: none, columns match, grants \{postgres=arwdDxt/postgres\}, in public: nothing$' \
+  'table \| Vote \| app_upvoteme, 6 row\(s\), RLS on, 0 polic\(ies\), Data API access: none, columns match' \
+  'verdict \| PASS' -- run postcheck.sql
 app after
 counts
 
 step "prisma migrate diff from the moved database to prisma/schema.prisma (empty: they match)"
-(cd "$ROOT" && DATABASE_URL="$URL" npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script --exit-code 2>&1 | grep -- '^--')
+expect '^-- This is an empty migration\.$' -- bash -c "cd '$ROOT' && DATABASE_URL='$URL' npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script --exit-code 2>&1"
 echo
 echo "All checks passed."

@@ -8,10 +8,13 @@
 -- migrate.sql again brings the views back.
 --
 -- Drops a view only if it is the move's own (its comment), it reads only
--- app_upvoteme's table of the same name, and nothing depends on it. Like
--- migrate.sql, it takes the locks first, children before parents, within
--- 800 ms (or 4/5 of deadlock_timeout) a try, up to 10 tries; if it gives
--- up, nothing has changed: run it again. Touches nothing else.
+-- app_upvoteme's table of the same name, and nothing depends on it. It
+-- locks only the views, never the tables the new version uses: DROP VIEW
+-- locks the view alone (LOCK TABLE on a view would lock its table too). The
+-- drops of one try get 800 ms (or 4/5 of deadlock_timeout) in all; a try
+-- that runs out undoes its drops, waits 0.1 to 0.5 s and starts again, up
+-- to 10 tries; if it gives up, nothing has changed: run it again. Touches
+-- nothing else.
 --
 -- The last statement returns the result: a row "result" ("dropped 8
 -- view(s) ...") and one row per name. Run as postgres.
@@ -62,21 +65,17 @@ begin
       foreach t in array to_drop loop
         left_ms := greatest(1, budget_ms - (extract(epoch from clock_timestamp() - started) * 1000)::int);
         perform set_config('lock_timeout', left_ms || 'ms', true);
-        execute format('lock table public.%I in access exclusive mode', t);
+        -- RESTRICT (the default): fails, and drops nothing, if anything depends on the view.
+        execute format('drop view public.%I', t);
       end loop;
       exit;
     exception when lock_not_available then
+      -- Leaving the block undid this try's drops.
       if try_no = 10 then
         raise exception 'cleanup.sql: no lock on public.% within % ms, 10 tries (the old version still has traffic); nothing changed, run it again', t, budget_ms;
       end if;
       perform pg_sleep(0.1 + random() * 0.4);
     end;
-  end loop;
-  perform set_config('lock_timeout', '200ms', true);
-
-  foreach t in array to_drop loop
-    -- RESTRICT (the default): fails, and drops nothing, if anything depends on the view.
-    execute format('drop view public.%I', t);
   end loop;
 
   perform set_config('upvoteme.cleanup', format('dropped %s view(s) in public%s; 8 of 8 tables in app_upvoteme',

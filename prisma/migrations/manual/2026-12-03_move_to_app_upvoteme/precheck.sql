@@ -5,20 +5,28 @@
 -- have exactly the columns of prisma/schema.prisma, and that nothing else in
 -- the shared project refers to them: no foreign key, view, policy, trigger or
 -- function outside the eight, no policy or trigger on them, no cron job, and
--- no Data API traffic in pg_stat_statements. It says STOP when it cannot see
--- that traffic (no pg_read_all_stats, hidden statements, or no statement by
--- the app recorded since the statistics were reset). It also records the
--- row counts that the post-check compares with.
+-- no Data API traffic in pg_stat_statements (statements in this database
+-- that name one of the eight in public, or with no schema). It says STOP
+-- when it cannot see that traffic (no pg_read_all_stats, hidden statements,
+-- or no statement by the app recorded since the statistics were reset), and
+-- WARN when what it sees is partial: statistics younger than 7 days,
+-- entries evicted since the reset, or GraphQL calls by the Data API roles
+-- (GraphQL names no table).
+-- It also records the row counts that the post-check compares with.
 --
--- Read-only: one transaction opened read only, never committed. The output
--- holds counts and catalogue facts only, never a row's content (the
+-- Read-only: one transaction opened read only, never committed; if the
+-- connection stays open, it ends itself after 5 s idle, so it never keeps
+-- the tables' shared locks (which would make migrate.sql give up). The
+-- output holds counts and catalogue facts only, never a row's content (the
 -- Supabase admin workflow's log is public).
 --
 -- Run as postgres (Supabase admin workflow `sql`, or the dashboard's SQL
--- editor). The last row, "verdict", says GO or STOP with the reasons.
+-- editor). The last row, "verdict", says GO, WARN (go on only if the owner
+-- accepts the named limits) or STOP, with the reasons.
 
 begin transaction read only;
 set local statement_timeout = '60s';
+set local idle_in_transaction_session_timeout = '5s';
 
 with
 expected(tbl, cols) as (values
@@ -153,20 +161,32 @@ traffic_xml as (
       (select string_agg(rolname || ' ' || n || ' statement(s) ' || calls || ' call(s)', '; ' order by calls desc)
        from (select r.rolname, count(*) as n, sum(s.calls)::bigint as calls
              from %1$s s join pg_roles r on r.oid = s.userid
-             where s.query ~ '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
+             where s.dbid = %3$s and s.query ~ %7$L
                and s.query !~* 'pg_stat_statements|pg_class|pg_namespace|pg_attribute'
              group by r.rolname) x) as roles,
       (select count(*) from %1$s s join pg_roles r on r.oid = s.userid
-       where s.query ~ '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
+       where s.dbid = %3$s and s.query ~ %7$L
          and r.rolname in ('anon', 'authenticated', 'service_role', 'authenticator')) as n_data_api,
       (select count(*) from %1$s s join pg_roles r on r.oid = s.userid
-       where r.rolname = %2$L and s.query ~ '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
+       where s.dbid = %3$s and r.rolname = %2$L
+         and s.query ~ %7$L
          and s.query !~* 'pg_stat_statements|pg_class|pg_namespace|pg_attribute') as n_owner,
-      (select count(*) from %1$s s where s.query = '<insufficient privilege>') as n_hidden,
-      %3$s as stats_reset$q$,
-    f.pss, coalesce(f.owner_name, 'postgres'),
+      (select count(*) from %1$s s where s.dbid = %3$s and s.query = '<insufficient privilege>') as n_hidden,
+      (select count(*) from %1$s s join pg_roles r on r.oid = s.userid
+       where s.dbid = %3$s and r.rolname in ('anon', 'authenticated', 'service_role', 'authenticator')
+         and s.query ~* 'graphql\.resolve|graphql_public\.graphql') as n_graphql,
+      %4$s as stats_reset, %5$s as reset_days, %6$s as dealloc$q$,
+    f.pss, coalesce(f.owner_name, 'postgres'), (select oid from pg_database where datname = current_database()),
     case when f.pss_info is null then 'null::text'
-      else format($q$(select to_char(stats_reset at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') from %s)$q$, f.pss_info) end),
+      else format($q$(select to_char(stats_reset at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') from %s)$q$, f.pss_info) end,
+    case when f.pss_info is null then 'null::int'
+      else format($q$(select floor(extract(epoch from now() - stats_reset) / 86400)::int from %s)$q$, f.pss_info) end,
+    case when f.pss_info is null then 'null::bigint' else format('(select dealloc from %s)', f.pss_info) end,
+    -- One of the eight, quoted, either in public ("public"."Topic",
+    -- public."Topic") or with no schema ("Topic", found through
+    -- search_path); never another schema's table ("wcv"."Session").
+    '(^|[^.a-zA-Z0-9_"])"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
+      || '|"?public"?\."(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'),
     false, true, '') end as x
   from facts2 f
 ),
@@ -175,7 +195,10 @@ traffic as (
     (xpath('/row/n_data_api/text()', x))[1]::text::int as n_data_api,
     (xpath('/row/n_owner/text()', x))[1]::text::int as n_owner,
     (xpath('/row/n_hidden/text()', x))[1]::text::int as n_hidden,
-    (xpath('/row/stats_reset/text()', x))[1]::text as stats_reset
+    (xpath('/row/n_graphql/text()', x))[1]::text::int as n_graphql,
+    (xpath('/row/stats_reset/text()', x))[1]::text as stats_reset,
+    (xpath('/row/reset_days/text()', x))[1]::text::int as reset_days,
+    (xpath('/row/dealloc/text()', x))[1]::text::bigint as dealloc
   from traffic_xml
 ),
 -- Content evidence, as counts only: which sign-in providers the accounts
@@ -233,7 +256,15 @@ stop as (
       || ': no traffic evidence yet, run again after visits' end,
     case when coalesce(t.n_data_api, 0) > 0 then t.n_data_api || ' Data API statement(s) used them' end,
     case when coalesce(e.n_other_providers, 0) > 0 then e.n_other_providers || ' account(s) with a provider UpvoteMe does not use' end
-  ], null) as reasons
+  ], null) as reasons,
+  -- Partial evidence: the owner decides whether it is enough (docs/schema-move.md, step 2).
+  array_remove(array[
+    case when f.pss is not null and coalesce(t.reset_days, 0) < 7 then 'statistics cover '
+      || coalesce(t.reset_days::text || ' day(s)', 'an unknown time') || ' (since ' || coalesce(t.stats_reset, '?') || '); 7 wanted' end,
+    case when coalesce(t.dealloc, 0) > 0 then t.dealloc || ' statement entr(ies) evicted since the reset (pg_stat_statements.max '
+      || coalesce(current_setting('pg_stat_statements.max', true), '?') || '): older traffic may be missing' end,
+    case when coalesce(t.n_graphql, 0) > 0 then t.n_graphql || ' GraphQL statement(s) by Data API roles: GraphQL names no table, so they may read these' end
+  ], null) as warnings
   from facts2 f, traffic t, evidence e
 ),
 out(ord, section, item, detail) as (
@@ -309,8 +340,11 @@ out(ord, section, item, detail) as (
   union all
   select 40, 'traffic', 'statement statistics',
     case when f.pss is null then 'pg_stat_statements not installed'
-    else f.pss || ', since ' || coalesce(t.stats_reset, '(reset time unknown)') || ', other roles readable: '
-      || case when f.can_read_stats then 'yes' else 'NO (no pg_read_all_stats)' end
+    else f.pss || ', since ' || coalesce(t.stats_reset, '(reset time unknown)')
+      || ' (' || coalesce(t.reset_days::text, '?') || ' day(s)), evicted entries (dealloc) ' || coalesce(t.dealloc::text, '?')
+      || ', max ' || coalesce(current_setting('pg_stat_statements.max', true), '?')
+      || ', track ' || coalesce(current_setting('pg_stat_statements.track', true), '?')
+      || ', other roles readable: ' || case when f.can_read_stats then 'yes' else 'NO (no pg_read_all_stats)' end
       || ', hidden statements ' || coalesce(t.n_hidden::text, '-') end
   from facts2 f, traffic t
   union all
@@ -326,6 +360,11 @@ out(ord, section, item, detail) as (
     else coalesce(t.n_data_api::text, '-') end
   from facts2 f, traffic t
   union all
+  select 44, 'traffic', 'GraphQL statements by Data API roles',
+    case when f.pss is null or not f.can_read_stats or coalesce(t.n_hidden, 0) > 0 then 'could not read'
+    else coalesce(t.n_graphql::text, '-') || ' (GraphQL names no table: not counted above)' end
+  from facts2 f, traffic t
+  union all
   select 50, 'evidence', 'Account providers', coalesce(e.providers, 'none') from evidence e
   union all
   select 51, 'evidence', 'VerificationToken rows', coalesce(e.tokens, '-') from evidence e
@@ -334,9 +373,11 @@ out(ord, section, item, detail) as (
   union all
   select 53, 'evidence', 'Topic rows', coalesce(e.topics, '-') from evidence e
   union all
-  select 90, 'verdict', case when cardinality(s.reasons) = 0 then 'GO' else 'STOP' end,
-    case when cardinality(s.reasons) = 0 then 'the 8 tables are UpvoteMe''s and nothing outside them refers to them; migrate.sql may run'
-    else array_to_string(s.reasons, ' | ') end
+  select 90, 'verdict',
+    case when cardinality(s.reasons) > 0 then 'STOP' when cardinality(s.warnings) > 0 then 'WARN' else 'GO' end,
+    case when cardinality(s.reasons) > 0 then array_to_string(s.reasons, ' | ')
+      when cardinality(s.warnings) > 0 then 'go on only if the owner accepts: ' || array_to_string(s.warnings, ' | ')
+      else 'the 8 tables are UpvoteMe''s and nothing outside them refers to them; migrate.sql may run' end
   from stop s
 )
 select section, item, detail from out order by ord;

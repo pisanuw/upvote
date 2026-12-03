@@ -13,10 +13,14 @@
 -- Compare the "rows" in each table line with the pre-check's: equal, or
 -- higher only by what people added on the live site in between.
 --
--- Read-only, counts and catalogue facts only. Run as postgres.
+-- Read-only (one read-only transaction, never committed), counts and
+-- catalogue facts only. Run as postgres.
 
 begin transaction read only;
 set local statement_timeout = '60s';
+-- If the connection stays open, it ends itself after 5 s idle, so it never
+-- keeps the tables' shared locks (which would make rollback.sql give up).
+set local idle_in_transaction_session_timeout = '5s';
 
 -- Try to read every table (and every view the move left in public) as anon
 -- and as authenticated. Each try must fail for lack of privilege; a read

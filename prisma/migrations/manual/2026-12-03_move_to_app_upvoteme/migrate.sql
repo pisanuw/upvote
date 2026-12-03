@@ -10,13 +10,16 @@
 --      own. A refusal names the first problem; precheck.sql lists them all.
 --   2. Takes all the locks it needs before changing anything, children
 --      before parents (Vote, Attachment, Comment, Topic, Account, Session,
---      User, VerificationToken), the order in which the app's writes take
---      them, and waits at most 800 ms in all (or 4/5 of deadlock_timeout,
---      if that is less). So it gives up before PostgreSQL's deadlock check
---      could cancel one of the app's statements instead. A try that runs
---      out of time lets go of every lock, waits 0.1 to 0.5 s and tries
---      again, up to 10 times; then it stops with nothing changed: run it
---      again.
+--      User, VerificationToken): the order of the app's inserts (a row, then
+--      its parent through the foreign key check). Cascading deletes go
+--      parent first, so the order alone does not prevent a deadlock; the
+--      time limit does. A try waits at most 800 ms in all (or 4/5 of
+--      deadlock_timeout, if that is less), so it gives up before
+--      PostgreSQL's deadlock check could cancel one of the app's
+--      statements instead. Do not raise that limit. A try that runs out of
+--      time lets go of every lock, waits 0.1 to 0.5 s and tries again, up
+--      to 10 times; a give-up thus takes about 10 s, with up to ten pauses
+--      of up to 0.8 s for the site, and changes nothing: run it again.
 --   3. Creates schema app_upvoteme, owned by the tables' owner, and moves
 --      each table with ALTER TABLE ... SET SCHEMA: the rows, indexes,
 --      constraints and foreign keys go with it; nothing is copied. (The
@@ -34,11 +37,14 @@
 --      rollback after cleanup, docs/schema-move.md).
 --
 -- A second run moves nothing and takes no exclusive lock: it only puts back
--- a missing view, row level security or a revoked grant.
+-- a missing view or a revoked grant. (If row level security was turned off
+-- on a table in between, it turns it on again, and that takes the table's
+-- lock, within the same limits.)
 --
 -- The last statement returns the result: a row "result" ("moved 8 table(s)
 -- now ...") and one row per table. Run as postgres (Supabase admin workflow
--- `sql`, or the SQL editor) after precheck.sql said GO.
+-- `sql`, or the SQL editor) after precheck.sql said GO (or WARN, accepted
+-- by the owner).
 
 begin;
 set local statement_timeout = '60s';

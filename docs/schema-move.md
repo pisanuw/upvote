@@ -45,12 +45,12 @@ Today's evidence says this is not needed.
 
 | File | What | Writes? |
 |---|---|---|
-| `prisma/migrations/manual/2026-12-03_move_to_app_upvoteme/precheck.sql` | Proves the eight are UpvoteMe's and nothing else uses them; row counts; verdict GO or STOP | no (read-only transaction) |
-| `.../migrate.sql` | Checks again, takes all eight locks, then creates the schema and moves the tables, turns on row level security, revokes the grants and leaves temporary views in `public`, all in one transaction. Run again, it moves nothing and takes no exclusive lock, but puts back any missing view. | yes |
-| `.../postcheck.sql` | check-schema's tests in SQL, plus actual reads as `anon` and `authenticated` that must be refused; verdict PASS or FAIL | no (read-only transaction) |
-| `.../cleanup.sql` | Drops the temporary views, and only those | yes |
+| `prisma/migrations/manual/2026-12-03_move_to_app_upvoteme/precheck.sql` | Proves the eight are UpvoteMe's and nothing else uses them; row counts; verdict GO, WARN (partial evidence, the owner decides) or STOP | no (read-only transaction, ends itself after 5 s idle) |
+| `.../migrate.sql` | Checks again, takes all eight locks, then creates the schema and moves the tables, turns on row level security, revokes the grants and leaves temporary views in `public`, all in one transaction. Run again, it moves nothing and takes no exclusive lock (unless row level security was turned off on a table in between), but puts back any missing view. | yes |
+| `.../postcheck.sql` | check-schema's tests in SQL, plus actual reads as `anon` and `authenticated` that must be refused; verdict PASS or FAIL | no (read-only transaction, ends itself after 5 s idle) |
+| `.../cleanup.sql` | Drops the temporary views, and only those; it locks the views, never the tables the new version uses | yes |
 | `.../rollback.sql` | Moves everything back to `public` | yes |
-| `.../local-test/` | The local test: `run.sh`; a Supabase-like database and seed rows; the app's database calls (`app-check.mjs`); steady traffic while a file runs (`live-check.mjs`); each file run the way the admin workflow runs it (`as-runner.mjs`) | local only |
+| `.../local-test/` | The local test: `run.sh`; a Supabase-like database and seed rows; the app's database calls (`app-check.mjs`); steady traffic while a file runs (`live-check.mjs`); each file run the way the admin workflow runs it (`as-runner.mjs`); a read-only file's connection left open (`linger.mjs`) | local only |
 | `prisma/schema.prisma` | `schemas` and `@@schema("app_upvoteme")` | |
 | `prisma/migrations/manual/enable_rls.sql` | For a fresh database after `db push`: row level security and revokes in `app_upvoteme` | |
 
@@ -59,6 +59,7 @@ Each SQL file:
 - is self-contained and safe to run twice;
 - prints only counts and catalogue facts, never a row's content, because the Supabase admin workflow's log is public;
 - ends with the rows the operator reads: the workflow prints only returned rows, never a NOTICE;
+- if it is read-only (`precheck.sql`, `postcheck.sql`), never commits, and ends its own session after 5 s idle. A runner that kept the connection open would otherwise keep shared locks on the eight tables, and `migrate.sql` or `rollback.sql` would give up on every try;
 - keeps a refusal's message well under the 300 characters the workflow shows of an error, and names the first problem only. After a refusal, run `precheck.sql` for the full list.
 
 ### What the pre-check proves
@@ -75,13 +76,26 @@ It stops (verdict STOP, and `migrate.sql` refuses with the same reasons) if any 
 - any `pg_cron` job names them;
 - a policy or a user trigger is on one of the eight. UpvoteMe has neither, so one means someone set the table up for another use, a policy for the Data API, say. Find out whose it is before going on;
 - `app_upvoteme` already holds other objects;
-- `pg_stat_statements` shows any statement on them run as `anon`, `authenticated`, `service_role` or `authenticator`, which would mean Data API traffic (pre-check only).
+- `pg_stat_statements` shows any statement in this database that names `"public"."<one of the eight>"`, run as `anon`, `authenticated`, `service_role` or `authenticator`, which would mean Data API traffic (pre-check only). PostgREST and Prisma both name the schema, so a same-named table in another schema does not count.
 
-The Data API check is the plan's only evidence that no other client uses these tables, so the pre-check also says STOP when it cannot see that traffic (pre-check only):
+The Data API check is the plan's main evidence that no other client uses these tables, so the pre-check also says STOP when it cannot see that traffic (pre-check only):
 
 - `pg_stat_statements` is not installed;
 - the running role cannot read other roles' statements: no `pg_read_all_stats`, or some statements show as `<insufficient privilege>`;
 - no statement on the eight by the tables' owner has been recorded since the statistics were last reset. The row "statement statistics" gives the reset time. Wait for visits and run the pre-check again.
+
+It says WARN, and the owner decides whether the evidence is enough, when what it sees is partial (pre-check only):
+
+- **The window is short.** The statistics were reset less than 7 days ago, or the reset time is unknown. A client that runs weekly may not show.
+- **Entries were evicted.** `pg_stat_statements` has evicted entries since the reset (`dealloc` above 0, when more than `pg_stat_statements.max` distinct statements were seen). Older traffic may be gone, and the reset time does not show it.
+- **GraphQL calls.** The Data API roles made GraphQL calls. pg_graphql records them as `graphql.resolve(...)`, which names no table, so they are never in the Data API count. The pre-check counts them separately.
+
+Two blind spots remain whatever the verdict:
+
+- GraphQL calls are counted, but which tables they read is not known;
+- `pg_stat_statements` shows nothing from before its window.
+
+The second source of evidence is a search of the HintWise repositories (the local clones of every app that uses this Supabase project) for reads of the eight through the Data API with the service-role key: `.from('Topic')` and the like, `/rest/v1/Topic`, and `/graphql/v1`. Do it once before step 2. Today none are known. Only a service-role client could read the tables at all, since row level security gives `anon` and `authenticated` no rows.
 
 It also shows evidence that the rows are UpvoteMe's, as counts:
 
@@ -101,37 +115,47 @@ It also shows evidence that the rows are UpvoteMe's, as counts:
 
 The version live today names `"public"."Topic"` and keeps working through these views while the new version builds. The new version names `"app_upvoteme"."Topic"` directly. In the local test, both versions ran at once against the moved tables and passed the repository's smoke tests, and each read what the other wrote. That includes the vote upsert and the sign-in code's `ON CONFLICT DO NOTHING` through the views.
 
-**A pause of up to about a second.** Moving a table needs an exclusive lock on it, so requests that touch the eight tables while `migrate.sql` takes its locks wait. `migrate.sql` takes all eight locks before changing anything, children before parents, the order in which the app's writes take them. It waits at most 800 ms for all of them together (or 4/5 of `deadlock_timeout`, if that is less).
+**A pause of up to about a second.** Moving a table needs an exclusive lock on it, so requests that touch the eight tables while `migrate.sql` takes its locks wait. `migrate.sql` takes all eight locks before changing anything, children before parents. That is the order of the app's inserts (a row, then its parent through the foreign key check), but cascading deletes go parent first (Topic, then Comment, Vote and Attachment; User, then Account and Session). So the order alone does not prevent a deadlock: the time limit does. A try waits at most 800 ms for all eight together (or 4/5 of `deadlock_timeout`, if that is less), under PostgreSQL's 1 s deadlock check. Do not raise that limit.
 
-If the 800 ms run out, it lets go of everything and waits 0.1 to 0.5 s, so waiting requests go through. Then it tries again, up to 10 times. Once it has the locks, the move itself takes milliseconds.
+If the 800 ms run out, it lets go of everything and waits 0.1 to 0.5 s, so waiting requests go through. Then it tries again, up to 10 times. Once it has the locks, the move itself takes milliseconds. The worst case is a give-up after about 10 s, with up to ten pauses of up to 0.8 s each for the site, and nothing changed.
 
-So a visitor's request can wait up to 0.8 s, possibly more than once in a run, and then goes on. The migration gives up before PostgreSQL's deadlock check would cancel one of the app's statements. In the local test, `migrate.sql` and `rollback.sql` each ran 15 times under steady writes from four workers. No app call failed in about 6,600 rounds of nine calls each, and the slowest round took 1.7 s. Every run went through in one file run, `migrate.sql` on try 1 to 3. The round 1 version of `migrate.sql` lost an app statement to a deadlock in 1 of 3 runs under the same load.
+So a visitor's request can wait up to 0.8 s, possibly more than once in a run, and then goes on. The migration gives up before PostgreSQL's deadlock check would cancel one of the app's statements. In the local test, `migrate.sql` and `rollback.sql` each ran 15 times under steady writes from four workers, in each of two full runs of `run.sh` (3 December 2026). No app call failed in about 23,000 rounds of nine calls each, and the slowest round took 1.7 s. Every run went through in one file run, `migrate.sql` on try 1 to 3. The round 1 version of `migrate.sql` lost an app statement to a deadlock in 1 of 3 runs under the same load.
 
-In theory one rare interleaving remains: an app transaction waiting on the migration for more than a second while the migration waits on it. That would fail one request once, and the visitor's retry works. If all 10 tries fail ("no lock on ... 10 tries"), nothing has changed: run the file again. Pick a quiet hour all the same.
+In theory one rare case remains: a three-way cycle. An app request already waiting on another app request before the try began would reach its own deadlock check first, and PostgreSQL might cancel it rather than the migration. UpvoteMe's writes are single statements, so this is rarer still. It would fail one request once, and the visitor's retry works. If all 10 tries fail ("no lock on ... 10 tries"), nothing has changed: run the file again. If that happens twice in a row, stop (RC2 below). Pick a quiet hour all the same.
 
 | # | Step | Who | Expect |
 |---|---|---|---|
 | 0 | A Reviewer approves this branch. The owner says yes to the release. | Reviewer, owner | |
 | 1 | Make the SQL runnable. Copy the five files unchanged into claude-built-apps `platform/supabase/ops/upvoteme-schema-move/` and commit them to claude-built-apps main: the Supabase admin workflow's `sql` command runs files from that repository. After the push, compare each file's sha256 with this branch's. The fallback is that the owner pastes each file into the Supabase SQL editor, which runs as `postgres`. | PManager | The five sha256 equal. |
-| 2 | `precheck.sql` (Supabase admin, `sql`; it is read-only, but `sql` always waits for the owner's approval). | PManager | See the list below. Keep the row counts. On STOP, stop here: nothing has changed. |
-| 3 | `migrate.sql` (`sql`, owner's approval). | PManager | First row: `result | moved 8 table(s) now (...); 0 already in app_upvoteme; views created 8; ... owner postgres; locks in N ms on try K`. Then 8 rows `app_upvoteme, N row(s), RLS on, 0 polic(ies), grants {postgres=...}, view in public: yes`. The live site keeps working through the views. |
+| 2 | Before it, the repository search for service-role reads of the eight (above). Then `precheck.sql` (Supabase admin, `sql`; it is read-only, but `sql` always waits for the owner's approval). | PManager | See RC1 below. Keep the row counts. On STOP, stop here: nothing has changed. On WARN, the owner accepts the named limits in writing, or the release waits. |
+| 3 | `migrate.sql` (`sql`, owner's approval). | PManager | First row: `result | moved 8 table(s) now (...); 0 already in app_upvoteme; views created 8; ... owner postgres; locks in N ms on try K`. Then 8 rows `app_upvoteme, N row(s), RLS on, 0 polic(ies), grants {postgres=...}, view in public: yes`. The live site keeps working through the views. On "10 tries", see RC2. |
 | 4 | `postcheck.sql` (`sql`), then `check-schema app_upvoteme` (read-only, no approval). | PManager | Three rows to read: `verdict | PASS`; `reads as anon and authenticated | passed: 32 read(s) ..., all refused` (anything else, such as "not run", is a FAIL); `views the move left in public | 8 of 8`. Each table's rows equal step 2's, or higher only by new activity. check-schema passes, with 8 warnings "RLS is on but has no policy" (by design: only the owner uses these tables) and the advisor's matching INFO notes. |
 | 5 | Open the pull request from `fix/upvoteme-app-schema` (only now, so that the Deploy Preview runs against the moved tables). Check the preview read-only: `/` 200, `/api/auth/providers` 200, `/api/t/doesnotexist` 404 (that runs a query: a database error would be a 500). | PManager | |
 | 6 | Squash-merge: Netlify builds and publishes main, about 2 to 4 minutes. The old version serves through the views until the publish. | PManager | |
 | 7 | Live check on upvoteme.hintwise.org: the same read-only requests, and no "does not exist" in the Netlify function log. Optionally the owner votes or comments once. | PManager, owner | |
 | 8 | `cleanup.sql` (`sql`, owner's approval), recommended a day after step 6 (see Rollback), then `postcheck.sql` again. | PManager | `result | dropped 8 view(s) in public (...); 8 of 8 tables in app_upvoteme`. Then the post-check: `verdict | PASS`, `passed: 16 read(s)`, `0 of 8`. |
 
-What to read in step 2, besides `verdict | GO`. These rows carry the plan's assumptions:
+**RC1, what to read in step 2.** First `verdict`. GO goes on. WARN goes on only once the owner has accepted each named limit: a window under 7 days, evicted entries, GraphQL calls. STOP stops.
+
+In the release request, tell the owner the pre-check's limits: it cannot say which tables GraphQL calls read, and it sees nothing from before its window.
+
+These rows carry the plan's assumptions and must read as shown:
 
 - `connection`: `current_user postgres`, which shows the role the workflow runs as;
 - every `table` row: `owner postgres, RLS on, 0 polic(ies), 0 trigger(s), columns match`;
 - `foreign keys inside the eight | 8`;
 - `grantees besides the owner and the Data API roles | none`;
-- `statement statistics`: `other roles readable: yes, hidden statements 0`, and the reset time;
+- `statement statistics`: `other roles readable: yes, hidden statements 0`; the reset time at least 7 days back; `evicted entries (dealloc) 0`;
 - `roles that ran statements on them` lists `postgres` with statements, and `statements on them by the owner` is above 0. This is the evidence that the app connects as the owner;
-- `Data API statements | 0`;
+- `Data API statements | 0` and `GraphQL statements by Data API roles | 0`;
+- `same names elsewhere | none` (a same-named table elsewhere no longer counts as traffic, but the move's checks treat any object with these names outside `public` as a question to answer first);
+- `schema app_upvoteme | does not exist yet`;
 - `Account providers`: `other 0`;
 - `lock settings`: `deadlock_timeout` (1s by default).
+
+**A STOP that waiting cannot clear.** Examples: an "other" provider, a missing statistics role, Data API statements, a same-named object that turns out to matter, or anything the plan did not foresee. Stop the release, and take the output back to Builder and Reviewer. Never edit a check on release day: the five files are pinned by sha256 at step 1, and a changed file is a new review.
+
+**RC2, a give-up twice in a row.** If `migrate.sql` or `rollback.sql` gives up with "10 tries" twice in a row, stop re-running. Each run costs an approval and about 10 s of pauses. Something holds a lock on the eight for seconds: a long query, a backup, or a session left open. The read-only files end their own sessions after 5 s idle, so it is not them. Ask the owner to look at the dashboard's active connections (or run the pre-check, whose "connections now" row lists them) before trying again.
 
 ## Rollback
 
@@ -141,7 +165,7 @@ Row level security stays on. The tables keep only their owner's grants: the gran
 
 - **After step 3, before the merge.** Run `rollback.sql` and close the pull request. The live version works throughout: first through the views, then on the tables.
 - **After the merge, before cleanup.** First make the previous version live again: in Netlify, publish the previous production deploy (instant), or merge a revert (a build of 2 to 4 minutes). It works through the views. Then run `rollback.sql`. There is no gap. Revert the change on main if Netlify's previous deploy was used, so the next deploy does not bring `app_upvoteme` back.
-- **After cleanup.** First run `migrate.sql` again. It moves nothing and takes no exclusive lock, and it recreates the eight views: `result | moved 0 table(s) now; 8 already in app_upvoteme; views created 8`. Then go on as in the case before: publish the previous deploy, then `rollback.sql`. There is no gap. Skipping the `migrate.sql` run leaves a gap between `rollback.sql` and the publish (the new version fails): under a minute with Netlify's "Publish deploy", 2 to 4 minutes with a revert build.
+- **After cleanup.** First run `migrate.sql` again. It moves nothing and takes no exclusive lock (unless row level security was turned off on a table in between), and it recreates the eight views: `result | moved 0 table(s) now; 8 already in app_upvoteme; views created 8`. Then go on as in the case before: publish the previous deploy, then `rollback.sql`. There is no gap. Skipping the `migrate.sql` run leaves a gap between `rollback.sql` and the publish (the new version fails): under a minute with Netlify's "Publish deploy", 2 to 4 minutes with a revert build.
 
 ## Afterwards
 
@@ -167,15 +191,18 @@ Tested on a throwaway local PostgreSQL 16 shaped like the Supabase project:
 - other apps' tables in `public` and in another schema;
 - UpvoteMe's tables created by `prisma db push` from the schema before the move, with made-up rows.
 
-`local-test/run.sh` runs the files as the Supabase admin workflow does (`as-runner.mjs`: the whole file as one query, only the returned rows shown, errors cut at 300 characters). Any unexpected result stops it.
+`local-test/run.sh` runs the files as the Supabase admin workflow does (`as-runner.mjs`: the whole file as one query, only the returned rows shown, errors cut at 300 characters). Each expected row is its own check, and any unexpected result stops it.
 
-- `precheck.sql` gives GO.
+- `precheck.sql` gives WARN with one limit only: "statistics cover 0 day(s) ...; 7 wanted", since local statistics are minutes old. GO itself (a week of statistics) cannot be shown locally. `same names elsewhere | none` and `schema app_upvoteme | does not exist yet` are as expected.
 - `precheck.sql` says STOP:
-  - after `anon` read a table ("1 Data API statement(s)");
   - right after a statistics reset ("no statement on the eight by postgres recorded since ...");
+  - after `anon` read `public."Topic"` ("1 Data API statement(s)");
   - without `pg_read_all_stats` ("could not read"; "cannot read other roles' statements").
 
-  It says GO again once the app has run and the role is back.
+  It goes back to the window-only WARN once the app has run and the role is back.
+- `precheck.sql` does not count an `anon` read of another schema's `wcv."Session"` (Data API statements 0, the table listed under "same names elsewhere").
+- `precheck.sql` says WARN for one `anon` GraphQL call ("1 GraphQL statement(s) by Data API roles").
+- By hand, on the same cluster restarted with `pg_stat_statements.max = 100`, 300 distinct statements evicted 24 entries. The pre-check then said WARN, "24 statement entr(ies) evicted since the reset", and the owner's statements on the eight had dropped from 27 to 3. That is the case the WARN exists for.
 - `migrate.sql` refuses, changes nothing, and names the problem in 93 to 136 characters, when:
   - a function elsewhere names a table;
   - another app's table has a foreign key to `User`;
@@ -186,17 +213,18 @@ Tested on a throwaway local PostgreSQL 16 shaped like the Supabase project:
   - a lock is held through all 10 tries.
 
   The pre-check says STOP for the grant, the policy and the trigger too.
-- **Under steady traffic** (`live-check.mjs`: four workers through the old client, one pool kept open), 15 runs each of `migrate.sql` and `rollback.sql`, and one of `cleanup.sql` under the new client. No app call failed, and every run went through.
-- `migrate.sql` moves the 8 tables: its first row reads `result | moved 8 table(s) now ...`. A second run, while the app holds a write transaction open, moves 0, takes no exclusive lock and returns in about 0.3 s.
+- **Under steady traffic** (`live-check.mjs`: four workers through the old client, one pool kept open), 15 runs each of `migrate.sql` and `rollback.sql`, and one of `cleanup.sql` under the new client. No app call failed (17,449 rounds in the last run, slowest 848 ms), and every run went through, `migrate.sql` on try 1 or 2.
+- `migrate.sql` moves the 8 tables while a connection that ran `precheck.sql` stays open (`linger.mjs`). That session ends itself after 5 s idle and lets go of its shared locks, and `migrate.sql` gets its locks on a later try. Its first row reads `result | moved 8 table(s) now ...`. Without the timeout, the round 2 review saw every try fail.
+- A second run, while the app holds a write transaction open, moves 0, says "no lock needed" and returns at once.
 - `postcheck.sql`:
   - gives PASS, with 32 reads refused;
   - gives FAIL on a deliberate table grant to `anon`;
   - stops with "postcheck.sql FAIL: anon can read ..." when `anon` also has usage on the schema;
   - gives FAIL with "not run: postgres may not SET ROLE anon" when `postgres` may not switch to `anon`.
 - Between the migration and the deploy, the clients before and after the change both work.
-- `cleanup.sql` drops the views. After it, only the new client works.
+- `cleanup.sql` drops the views under traffic from the new version, and again (in the final pass) while the new version holds write locks on two tables: it returns at once, because it locks only the views. After it, only the new client works.
 - **Rollback after cleanup without a gap:** `migrate.sql` again recreates the 8 views, and the old client works again. Then `rollback.sql` moves the tables back and `precheck.sql` gives GO with the same counts.
-- `rollback.sql` also works with the views present, and a second run is a no-op.
+- `rollback.sql` also works with the views present, while a connection that ran `postcheck.sql` stays open (that session ends itself), and a second run is a no-op.
 - After the final migration, `prisma migrate diff` from the moved database to the new `schema.prisma` is empty.
 - The row counts end as they started (Account 2, Attachment 2, Comment 5, Session 2, Topic 2, User 3, VerificationToken 2, Vote 6). The other apps' tables and rows are unchanged throughout.
 

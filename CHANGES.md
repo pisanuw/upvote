@@ -66,5 +66,5 @@ Format: `YYYY-MM-DD [type] description` (max 200 chars). Types: decision, plan, 
 2026-11-26 [doc] README: a visitor-id salt is deleted once the first visit of a later UTC day is counted, not when its day is over.
 2026-11-26 [code] Analytics: load the tag only on canonical paths and never on the not-found page (public/hw-loader.js); the encoded mask entries are dropped again.
 2026-11-26 [code] Analytics: in-app targets are canonical too (safeCallbackUrl collapses //, else /; one rule in src/lib/canonical-path.ts, checked against the loader).
-2026-12-03 [plan] Schema move to app_upvoteme planned: precheck, migrate, postcheck, cleanup and rollback SQL, Prisma schemas/@@schema, docs/schema-move.md; tested on a local Supabase-like Postgres; release needs the owner's yes.
-2026-12-03 [plan] Schema move, review round 1: locks taken first (child first, 800 ms a try, 10 tries), no-op re-run without locks and restoring views, pre-check STOPs when blind to Data API traffic, result rows instead of notices, relacl checks, README and plan fixed.
+2026-12-03 [plan] Schema move to app_upvoteme planned: SQL to check, move, recheck, clean up and roll back; Prisma @@schema; docs/schema-move.md. Released only on the owner's yes.
+2026-12-03 [plan] Schema move after review: locks first (child first, 800 ms a try, 10 tries), lock-free re-run, pre-check STOP/WARN on missing evidence, 5 s idle timeout, result rows.
