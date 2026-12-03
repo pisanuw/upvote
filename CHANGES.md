@@ -67,3 +67,4 @@ Format: `YYYY-MM-DD [type] description` (max 200 chars). Types: decision, plan, 
 2026-11-26 [code] Analytics: load the tag only on canonical paths and never on the not-found page (public/hw-loader.js); the encoded mask entries are dropped again.
 2026-11-26 [code] Analytics: in-app targets are canonical too (safeCallbackUrl collapses //, else /; one rule in src/lib/canonical-path.ts, checked against the loader).
 2026-12-03 [code] hw-events.js is the platform copy sha256 60a5d0f1: canonical path before data-mask, any-case masks, so /T/ /A/ go out as /t/:id /a/:id; hw-loader.js unchanged, still needed.
+2026-12-03 [code] cross-spawn 7.0.6 to 7.1.2 by an npm override (GHSA-ghv9-86vm-4v8m, via prisma > @prisma/dev > foreground-child); npm audit --omit=dev 1 to 0.
