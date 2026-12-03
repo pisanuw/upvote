@@ -75,16 +75,20 @@ cp .env.example .env
 3. Set your Supabase connection URL and storage settings in `.env`
 
 ```bash
-DATABASE_URL="postgresql://postgres:[YOUR_PASSWORD]@db.[YOUR_PROJECT_REF].supabase.co:5432/postgres?schema=public"
+DATABASE_URL="postgresql://postgres:[YOUR_PASSWORD]@db.[YOUR_PROJECT_REF].supabase.co:5432/postgres"
 SUPABASE_URL="https://[YOUR_PROJECT_REF].supabase.co"
 SUPABASE_SERVICE_ROLE_KEY="[YOUR_SUPABASE_SERVICE_ROLE_KEY]"
 SUPABASE_STORAGE_BUCKET="attachments"
 ```
 
-4. Sync schema to Supabase
+4. On a fresh database only, create the tables in the schema `app_upvoteme`
+   (`prisma/schema.prisma`) and turn on row level security. On the shared
+   HintWise project they already exist: never run this there
+   (`docs/schema-move.md`).
 
 ```bash
 npm run prisma:push
+psql "$DATABASE_URL" -f prisma/migrations/manual/enable_rls.sql
 ```
 
 5. Start dev server

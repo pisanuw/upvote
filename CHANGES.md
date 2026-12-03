@@ -66,3 +66,4 @@ Format: `YYYY-MM-DD [type] description` (max 200 chars). Types: decision, plan, 
 2026-11-26 [doc] README: a visitor-id salt is deleted once the first visit of a later UTC day is counted, not when its day is over.
 2026-11-26 [code] Analytics: load the tag only on canonical paths and never on the not-found page (public/hw-loader.js); the encoded mask entries are dropped again.
 2026-11-26 [code] Analytics: in-app targets are canonical too (safeCallbackUrl collapses //, else /; one rule in src/lib/canonical-path.ts, checked against the loader).
+2026-12-03 [plan] Schema move to app_upvoteme planned: precheck, migrate, postcheck, cleanup and rollback SQL, Prisma schemas/@@schema, docs/schema-move.md; tested on a local Supabase-like Postgres; release needs the owner's yes.
