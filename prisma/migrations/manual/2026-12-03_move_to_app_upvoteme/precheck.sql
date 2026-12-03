@@ -4,8 +4,11 @@
 -- Vote, Attachment, User, Account, Session, VerificationToken) are in public,
 -- have exactly the columns of prisma/schema.prisma, and that nothing else in
 -- the shared project refers to them: no foreign key, view, policy, trigger or
--- function outside the eight, no cron job, and no Data API traffic. It also
--- records the row counts that the post-check compares with.
+-- function outside the eight, no policy or trigger on them, no cron job, and
+-- no Data API traffic in pg_stat_statements. It says STOP when it cannot see
+-- that traffic (no pg_read_all_stats, hidden statements, or no statement by
+-- the app recorded since the statistics were reset). It also records the
+-- row counts that the post-check compares with.
 --
 -- Read-only: one transaction opened read only, never committed. The output
 -- holds counts and catalogue facts only, never a row's content (the
@@ -124,37 +127,69 @@ facts as (
     -- app connected as one of them, it would need usage on app_upvoteme.
     (select string_agg(distinct pg_get_userbyid(a.grantee), ', ') from src s, aclexplode(s.relacl) a
       where a.grantee <> 0 and a.grantee <> (select relowner from pg_class where oid = s.oid)
-        and pg_get_userbyid(a.grantee) not in ('anon', 'authenticated', 'service_role')) as other_grantees
+        and pg_get_userbyid(a.grantee) not in ('anon', 'authenticated', 'service_role')) as other_grantees,
+    (select min(owner) from src) as owner_name,
+    -- UpvoteMe has no policy and no trigger: one means someone else set the
+    -- table up for another use (a policy for the Data API, say).
+    (select string_agg(distinct s.tbl, ', ') from src s join pg_policy p on p.polrelid = s.oid) as policy_tables,
+    (select string_agg(s.tbl || '.' || g.tgname, ', ') from src s join pg_trigger g on g.tgrelid = s.oid and not g.tgisinternal) as triggers,
+    (select rolsuper or pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') from pg_roles where rolname = current_user) as can_read_stats
+),
+facts2 as (
+  select f.*,
+    (select format('%I.%I', n.nspname, i.relname) from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       join pg_class i on i.relnamespace = n.oid and i.relname = 'pg_stat_statements_info'
+      where c.oid = f.pss::regclass) as pss_info
+  from facts f
 ),
 -- Which roles ran statements on the eight since the statistics were last
 -- reset (catalogue queries such as this one left out). The Data API runs as
--- anon, authenticated or service_role; UpvoteMe runs as postgres.
+-- anon, authenticated or service_role; UpvoteMe runs as the tables' owner.
+-- Other roles' statements read '<insufficient privilege>' without
+-- pg_read_all_stats, so the counts below say when they could not be read.
+traffic_xml as (
+  select case when f.pss is null then null else query_to_xml(format($q$
+    select
+      (select string_agg(rolname || ' ' || n || ' statement(s) ' || calls || ' call(s)', '; ' order by calls desc)
+       from (select r.rolname, count(*) as n, sum(s.calls)::bigint as calls
+             from %1$s s join pg_roles r on r.oid = s.userid
+             where s.query ~ '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
+               and s.query !~* 'pg_stat_statements|pg_class|pg_namespace|pg_attribute'
+             group by r.rolname) x) as roles,
+      (select count(*) from %1$s s join pg_roles r on r.oid = s.userid
+       where s.query ~ '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
+         and r.rolname in ('anon', 'authenticated', 'service_role', 'authenticator')) as n_data_api,
+      (select count(*) from %1$s s join pg_roles r on r.oid = s.userid
+       where r.rolname = %2$L and s.query ~ '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
+         and s.query !~* 'pg_stat_statements|pg_class|pg_namespace|pg_attribute') as n_owner,
+      (select count(*) from %1$s s where s.query = '<insufficient privilege>') as n_hidden,
+      %3$s as stats_reset$q$,
+    f.pss, coalesce(f.owner_name, 'postgres'),
+    case when f.pss_info is null then 'null::text'
+      else format($q$(select to_char(stats_reset at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') from %s)$q$, f.pss_info) end),
+    false, true, '') end as x
+  from facts2 f
+),
 traffic as (
-  select case when f.pss is null then null else
-    (xpath('/row/c/text()', query_to_xml(format($q$
-      select string_agg(rolname || ' ' || n || ' statement(s) ' || calls || ' call(s)', '; ' order by calls desc) as c
-      from (select r.rolname, count(*) as n, sum(s.calls)::bigint as calls
-            from %s s join pg_roles r on r.oid = s.userid
-            where s.query ~ '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
-              and s.query !~* 'pg_stat_statements|pg_class|pg_namespace|pg_attribute'
-            group by r.rolname) x$q$, f.pss), false, true, '')))[1]::text
-  end as roles,
-  case when f.pss is null then null else
-    (xpath('/row/c/text()', query_to_xml(format($q$
-      select count(*) as c from %s s join pg_roles r on r.oid = s.userid
-      where s.query ~ '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
-        and r.rolname in ('anon', 'authenticated', 'service_role', 'authenticator')$q$, f.pss), false, true, '')))[1]::text::int
-  end as n_data_api
-  from facts f
+  select (xpath('/row/roles/text()', x))[1]::text as roles,
+    (xpath('/row/n_data_api/text()', x))[1]::text::int as n_data_api,
+    (xpath('/row/n_owner/text()', x))[1]::text::int as n_owner,
+    (xpath('/row/n_hidden/text()', x))[1]::text::int as n_hidden,
+    (xpath('/row/stats_reset/text()', x))[1]::text as stats_reset
+  from traffic_xml
 ),
 -- Content evidence, as counts only: which sign-in providers the accounts
 -- use (UpvoteMe: supabase, google, email), and the shape of the
 -- verification tokens (UpvoteMe: "Sign-in code ..." rows, or an address).
 evidence as (
   select
+    -- Counts per known provider and one count for the rest: an unexpected
+    -- value is never printed (the workflow log is public).
     case when exists (select 1 from src where tbl = 'Account') then
-      (xpath('/row/c/text()', query_to_xml($q$select string_agg(provider || ' ' || n, ', ' order by provider) as c
-        from (select provider, count(*) as n from public."Account" group by provider) x$q$, false, true, '')))[1]::text
+      (xpath('/row/c/text()', query_to_xml($q$select 'supabase ' || count(*) filter (where provider = 'supabase')
+        || ', google ' || count(*) filter (where provider = 'google') || ', email ' || count(*) filter (where provider = 'email')
+        || ', other ' || count(*) filter (where provider not in ('supabase', 'google', 'email')) as c
+        from public."Account"$q$, false, true, '')))[1]::text
     end as providers,
     case when exists (select 1 from src where tbl = 'Account') then
       (xpath('/row/c/text()', query_to_xml($q$select count(*) as c from public."Account"
@@ -187,10 +222,19 @@ stop as (
     case when f.n_fnrefs > 0 then 'functions name them: ' || f.fnrefs end,
     case when coalesce(f.n_cron, 0) > 0 then f.n_cron || ' cron job(s) name them' end,
     case when f.has_schema > 0 and f.in_schema > 0 then 'schema app_upvoteme already holds ' || f.in_schema || ' object(s)' end,
+    case when f.policy_tables is not null then 'policies on ' || f.policy_tables || ' (UpvoteMe has none)' end,
+    case when f.triggers is not null then 'triggers on the eight: ' || f.triggers || ' (UpvoteMe has none)' end,
+    case when f.pss is null then 'no pg_stat_statements: Data API traffic cannot be checked' end,
+    case when f.pss is not null and not f.can_read_stats then 'cannot read other roles'' statements (' || current_user
+      || ' lacks pg_read_all_stats): Data API traffic unknown' end,
+    case when coalesce(t.n_hidden, 0) > 0 then t.n_hidden || ' statement(s) hidden as <insufficient privilege>' end,
+    case when f.pss is not null and coalesce(t.n_owner, 0) = 0 then 'no statement on the eight by '
+      || coalesce(f.owner_name, 'the owner') || ' recorded since ' || coalesce(t.stats_reset, 'the last reset')
+      || ': no traffic evidence yet, run again after visits' end,
     case when coalesce(t.n_data_api, 0) > 0 then t.n_data_api || ' Data API statement(s) used them' end,
     case when coalesce(e.n_other_providers, 0) > 0 then e.n_other_providers || ' account(s) with a provider UpvoteMe does not use' end
   ], null) as reasons
-  from facts f, traffic t, evidence e
+  from facts2 f, traffic t, evidence e
 ),
 out(ord, section, item, detail) as (
   select 10, 'context', 'connection',
@@ -217,6 +261,10 @@ out(ord, section, item, detail) as (
   union all
   select 16, 'context', 'grantees besides the owner and the Data API roles', coalesce(f.other_grantees, 'none')
   from facts f
+  union all
+  select 17, 'context', 'lock settings',
+    'deadlock_timeout ' || current_setting('deadlock_timeout') || ', lock_timeout ' || current_setting('lock_timeout')
+    || ' (migrate.sql waits at most 800 ms, or 4/5 of deadlock_timeout if that is less, for all eight locks)'
   union all
   select 15, 'context', 'other mixed-case tables in public',
     coalesce((select string_agg(c.relname, ', ' order by c.relname) from pg_class c
@@ -259,10 +307,24 @@ out(ord, section, item, detail) as (
   union all
   select 37, 'references', 'same names elsewhere', coalesce(f.elsewhere, 'none') from facts f
   union all
-  select 40, 'traffic', 'roles that ran statements on them', coalesce(t.roles, case when f.pss is null then 'pg_stat_statements not installed' else 'none recorded' end)
-  from facts f, traffic t
+  select 40, 'traffic', 'statement statistics',
+    case when f.pss is null then 'pg_stat_statements not installed'
+    else f.pss || ', since ' || coalesce(t.stats_reset, '(reset time unknown)') || ', other roles readable: '
+      || case when f.can_read_stats then 'yes' else 'NO (no pg_read_all_stats)' end
+      || ', hidden statements ' || coalesce(t.n_hidden::text, '-') end
+  from facts2 f, traffic t
   union all
-  select 41, 'traffic', 'Data API statements', coalesce(t.n_data_api::text, '-') from traffic t
+  select 41, 'traffic', 'roles that ran statements on them', coalesce(t.roles, case when f.pss is null then '-' else 'none recorded' end)
+  from facts2 f, traffic t
+  union all
+  select 42, 'traffic', 'statements on them by the owner', coalesce(f.owner_name, '-') || ': '
+    || coalesce(t.n_owner::text, '-') || case when coalesce(t.n_owner, 0) = 0 then ' (no evidence)' else '' end
+  from facts2 f, traffic t
+  union all
+  select 43, 'traffic', 'Data API statements',
+    case when f.pss is null or not f.can_read_stats or coalesce(t.n_hidden, 0) > 0 then 'could not read'
+    else coalesce(t.n_data_api::text, '-') end
+  from facts2 f, traffic t
   union all
   select 50, 'evidence', 'Account providers', coalesce(e.providers, 'none') from evidence e
   union all

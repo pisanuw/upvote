@@ -46,15 +46,20 @@ Today's evidence says this is not needed.
 | File | What | Writes? |
 |---|---|---|
 | `prisma/migrations/manual/2026-12-03_move_to_app_upvoteme/precheck.sql` | Proves the eight are UpvoteMe's and nothing else uses them; row counts; verdict GO or STOP | no (read-only transaction) |
-| `.../migrate.sql` | Checks again, then creates the schema and moves the tables, turns on row level security, revokes the grants and leaves temporary views in `public`, all in one transaction | yes |
+| `.../migrate.sql` | Checks again, takes all eight locks, then creates the schema and moves the tables, turns on row level security, revokes the grants and leaves temporary views in `public`, all in one transaction. Run again, it moves nothing and takes no exclusive lock, but puts back any missing view. | yes |
 | `.../postcheck.sql` | check-schema's tests in SQL, plus actual reads as `anon` and `authenticated` that must be refused; verdict PASS or FAIL | no (read-only transaction) |
 | `.../cleanup.sql` | Drops the temporary views, and only those | yes |
 | `.../rollback.sql` | Moves everything back to `public` | yes |
-| `.../local-test/` | The local test: `run.sh`, a Supabase-like database, seed rows, the app's database calls | local only |
+| `.../local-test/` | The local test: `run.sh`; a Supabase-like database and seed rows; the app's database calls (`app-check.mjs`); steady traffic while a file runs (`live-check.mjs`); each file run the way the admin workflow runs it (`as-runner.mjs`) | local only |
 | `prisma/schema.prisma` | `schemas` and `@@schema("app_upvoteme")` | |
 | `prisma/migrations/manual/enable_rls.sql` | For a fresh database after `db push`: row level security and revokes in `app_upvoteme` | |
 
-Each SQL file is self-contained, is safe to run twice, and prints only counts and catalogue facts, never a row's content. The Supabase admin workflow's log is public.
+Each SQL file:
+
+- is self-contained and safe to run twice;
+- prints only counts and catalogue facts, never a row's content, because the Supabase admin workflow's log is public;
+- ends with the rows the operator reads: the workflow prints only returned rows, never a NOTICE;
+- keeps a refusal's message well under the 300 characters the workflow shows of an error, and names the first problem only. After a refusal, run `precheck.sql` for the full list.
 
 ### What the pre-check proves
 
@@ -68,12 +73,19 @@ It stops (verdict STOP, and `migrate.sql` refuses with the same reasons) if any 
 - any view, rule, policy, trigger, default or other object outside the eight depends on them;
 - any function anywhere names them (`"Topic"` and the others are mixed case, so only quoted names can refer to them);
 - any `pg_cron` job names them;
+- a policy or a user trigger is on one of the eight. UpvoteMe has neither, so one means someone set the table up for another use, a policy for the Data API, say. Find out whose it is before going on;
 - `app_upvoteme` already holds other objects;
-- `pg_stat_statements` shows any statement on them run as `anon`, `authenticated`, `service_role` or `authenticator`, which would mean Data API traffic.
+- `pg_stat_statements` shows any statement on them run as `anon`, `authenticated`, `service_role` or `authenticator`, which would mean Data API traffic (pre-check only).
+
+The Data API check is the plan's only evidence that no other client uses these tables, so the pre-check also says STOP when it cannot see that traffic (pre-check only):
+
+- `pg_stat_statements` is not installed;
+- the running role cannot read other roles' statements: no `pg_read_all_stats`, or some statements show as `<insufficient privilege>`;
+- no statement on the eight by the tables' owner has been recorded since the statistics were last reset. The row "statement statistics" gives the reset time. Wait for visits and run the pre-check again.
 
 It also shows evidence that the rows are UpvoteMe's, as counts:
 
-- the `Account` providers, which should be `supabase`, `google` or `email`; any other provider is a STOP;
+- the `Account` providers, as counts for `supabase`, `google` and `email` and one count for "other". Any other provider is a STOP, and its name is never printed;
 - the shape of the `VerificationToken` identifiers (`Sign-in code ...` rows or addresses);
 - sessions, live and expired;
 - topics, with the dates of the first one and the last activity;
@@ -81,7 +93,7 @@ It also shows evidence that the rows are UpvoteMe's, as counts:
 
 ## Release, in order
 
-There is no outage. `migrate.sql` leaves a view in `public` for each moved table:
+**No window without tables.** `migrate.sql` leaves a view in `public` for each moved table:
 
 - each view has the same name as its table;
 - it is `security_invoker`;
@@ -89,27 +101,47 @@ There is no outage. `migrate.sql` leaves a view in `public` for each moved table
 
 The version live today names `"public"."Topic"` and keeps working through these views while the new version builds. The new version names `"app_upvoteme"."Topic"` directly. In the local test, both versions ran at once against the moved tables and passed the repository's smoke tests, and each read what the other wrote. That includes the vote upsert and the sign-in code's `ON CONFLICT DO NOTHING` through the views.
 
-The only pause is inside `migrate.sql`: `ALTER TABLE ... SET SCHEMA` takes a short exclusive lock on each table, for milliseconds. A request that arrives in that instant waits. The migration waits at most 5 seconds for a lock (`lock_timeout`). If it gives up, nothing has changed, and it can run again.
+**A pause of up to about a second.** Moving a table needs an exclusive lock on it, so requests that touch the eight tables while `migrate.sql` takes its locks wait. `migrate.sql` takes all eight locks before changing anything, children before parents, the order in which the app's writes take them. It waits at most 800 ms for all of them together (or 4/5 of `deadlock_timeout`, if that is less).
+
+If the 800 ms run out, it lets go of everything and waits 0.1 to 0.5 s, so waiting requests go through. Then it tries again, up to 10 times. Once it has the locks, the move itself takes milliseconds.
+
+So a visitor's request can wait up to 0.8 s, possibly more than once in a run, and then goes on. The migration gives up before PostgreSQL's deadlock check would cancel one of the app's statements. In the local test, `migrate.sql` and `rollback.sql` each ran 15 times under steady writes from four workers. No app call failed in about 6,600 rounds of nine calls each, and the slowest round took 1.7 s. Every run went through in one file run, `migrate.sql` on try 1 to 3. The round 1 version of `migrate.sql` lost an app statement to a deadlock in 1 of 3 runs under the same load.
+
+In theory one rare interleaving remains: an app transaction waiting on the migration for more than a second while the migration waits on it. That would fail one request once, and the visitor's retry works. If all 10 tries fail ("no lock on ... 10 tries"), nothing has changed: run the file again. Pick a quiet hour all the same.
 
 | # | Step | Who | Expect |
 |---|---|---|---|
 | 0 | A Reviewer approves this branch. The owner says yes to the release. | Reviewer, owner | |
-| 1 | Make the SQL runnable: copy the five files unchanged (same sha256 as this branch) into claude-built-apps `platform/supabase/ops/upvoteme-schema-move/`, because the Supabase admin workflow's `sql` command runs files from that repository. Or the owner pastes each file into the Supabase SQL editor, which runs as `postgres`. | PManager | |
-| 2 | `precheck.sql` (Supabase admin, `sql`; it is read-only, but `sql` always waits for the owner's approval). | PManager | Verdict GO. Keep the row counts. On STOP, stop here: nothing has changed. |
-| 3 | `migrate.sql` (`sql`, owner's approval). | PManager | "moved 8 table(s) ... owner postgres", and the 8 tables in `app_upvoteme` with `view_in_public` true. The live site keeps working through the views. |
-| 4 | `postcheck.sql` (`sql`), then `check-schema app_upvoteme` (read-only, no approval). | PManager | Verdict PASS, with the rows equal to step 2's or higher only by new activity. check-schema passes, with 8 warnings "RLS is on but has no policy" (by design: only the owner uses these tables) and the advisor's matching INFO notes. |
+| 1 | Make the SQL runnable. Copy the five files unchanged into claude-built-apps `platform/supabase/ops/upvoteme-schema-move/` and commit them to claude-built-apps main: the Supabase admin workflow's `sql` command runs files from that repository. After the push, compare each file's sha256 with this branch's. The fallback is that the owner pastes each file into the Supabase SQL editor, which runs as `postgres`. | PManager | The five sha256 equal. |
+| 2 | `precheck.sql` (Supabase admin, `sql`; it is read-only, but `sql` always waits for the owner's approval). | PManager | See the list below. Keep the row counts. On STOP, stop here: nothing has changed. |
+| 3 | `migrate.sql` (`sql`, owner's approval). | PManager | First row: `result | moved 8 table(s) now (...); 0 already in app_upvoteme; views created 8; ... owner postgres; locks in N ms on try K`. Then 8 rows `app_upvoteme, N row(s), RLS on, 0 polic(ies), grants {postgres=...}, view in public: yes`. The live site keeps working through the views. |
+| 4 | `postcheck.sql` (`sql`), then `check-schema app_upvoteme` (read-only, no approval). | PManager | Three rows to read: `verdict | PASS`; `reads as anon and authenticated | passed: 32 read(s) ..., all refused` (anything else, such as "not run", is a FAIL); `views the move left in public | 8 of 8`. Each table's rows equal step 2's, or higher only by new activity. check-schema passes, with 8 warnings "RLS is on but has no policy" (by design: only the owner uses these tables) and the advisor's matching INFO notes. |
 | 5 | Open the pull request from `fix/upvoteme-app-schema` (only now, so that the Deploy Preview runs against the moved tables). Check the preview read-only: `/` 200, `/api/auth/providers` 200, `/api/t/doesnotexist` 404 (that runs a query: a database error would be a 500). | PManager | |
 | 6 | Squash-merge: Netlify builds and publishes main, about 2 to 4 minutes. The old version serves through the views until the publish. | PManager | |
 | 7 | Live check on upvoteme.hintwise.org: the same read-only requests, and no "does not exist" in the Netlify function log. Optionally the owner votes or comments once. | PManager, owner | |
-| 8 | `cleanup.sql` (`sql`, owner's approval), recommended a day after step 6 (see Rollback), then `postcheck.sql` again. | PManager | "dropped 8 view(s)", verdict PASS, "0 of 8" views. |
+| 8 | `cleanup.sql` (`sql`, owner's approval), recommended a day after step 6 (see Rollback), then `postcheck.sql` again. | PManager | `result | dropped 8 view(s) in public (...); 8 of 8 tables in app_upvoteme`. Then the post-check: `verdict | PASS`, `passed: 16 read(s)`, `0 of 8`. |
+
+What to read in step 2, besides `verdict | GO`. These rows carry the plan's assumptions:
+
+- `connection`: `current_user postgres`, which shows the role the workflow runs as;
+- every `table` row: `owner postgres, RLS on, 0 polic(ies), 0 trigger(s), columns match`;
+- `foreign keys inside the eight | 8`;
+- `grantees besides the owner and the Data API roles | none`;
+- `statement statistics`: `other roles readable: yes, hidden statements 0`, and the reset time;
+- `roles that ran statements on them` lists `postgres` with statements, and `statements on them by the owner` is above 0. This is the evidence that the app connects as the owner;
+- `Data API statements | 0`;
+- `Account providers`: `other 0`;
+- `lock settings`: `deadlock_timeout` (1s by default).
 
 ## Rollback
 
-`rollback.sql` drops the move's views if they are there and moves the eight tables back to `public` (again `SET SCHEMA`, no copy). It drops `app_upvoteme` if it is then empty. Row level security stays on. The tables keep only their owner's grants: the grants `anon`, `authenticated` and `service_role` had before are not restored, because the app never used them and, with deny-all row level security, they returned no rows. A second run changes nothing.
+`rollback.sql` drops the move's views if they are there and moves the eight tables back to `public` (again `SET SCHEMA`, no copy). It drops `app_upvoteme` if it is then empty. Like `migrate.sql`, it takes its locks first, child tables first and each view before its table, within 800 ms a try, up to 10 tries.
+
+Row level security stays on. The tables keep only their owner's grants: the grants `anon`, `authenticated` and `service_role` had before are not restored, because the app never used them and, with deny-all row level security, they returned no rows. A second run changes nothing. Its first row reads `result | moved 8 table(s) back to public (...); dropped N view(s); schema app_upvoteme dropped`.
 
 - **After step 3, before the merge.** Run `rollback.sql` and close the pull request. The live version works throughout: first through the views, then on the tables.
-- **After the merge, before cleanup.** First make the previous version live again: in Netlify, publish the previous production deploy (instant), or merge a revert (a build of 2 to 4 minutes). It works through the views. Then run `rollback.sql`. There is no outage. Revert the change on main if Netlify's previous deploy was used, so the next deploy does not bring `app_upvoteme` back.
-- **After cleanup.** Run `rollback.sql`, then publish the previous production deploy, back to back. The new version fails between the two: under a minute with Netlify's "Publish deploy", 2 to 4 minutes with a revert build. This is why cleanup waits a day. If the owner wants a notice for that minute, a banner could say: "UpvoteMe is being updated and will be back in a minute."
+- **After the merge, before cleanup.** First make the previous version live again: in Netlify, publish the previous production deploy (instant), or merge a revert (a build of 2 to 4 minutes). It works through the views. Then run `rollback.sql`. There is no gap. Revert the change on main if Netlify's previous deploy was used, so the next deploy does not bring `app_upvoteme` back.
+- **After cleanup.** First run `migrate.sql` again. It moves nothing and takes no exclusive lock, and it recreates the eight views: `result | moved 0 table(s) now; 8 already in app_upvoteme; views created 8`. Then go on as in the case before: publish the previous deploy, then `rollback.sql`. There is no gap. Skipping the `migrate.sql` run leaves a gap between `rollback.sql` and the publish (the new version fails): under a minute with Netlify's "Publish deploy", 2 to 4 minutes with a revert build.
 
 ## Afterwards
 
@@ -120,9 +152,11 @@ The only pause is inside `migrate.sql`: `ALTER TABLE ... SET SCHEMA` takes a sho
 ## What the owner approves
 
 1. The release itself (T3): this migration on production data, and UpvoteMe's deploy.
-2. Each Supabase admin `sql` run: the pre-check, the migration, the post-check and the cleanup, plus `rollback.sql` if it comes to that.
-3. Opening the pull request (a paid Deploy Preview) and the merge (a paid production deploy).
-4. When to run `cleanup.sql`: a day after the deploy is recommended.
+2. The commit of the five SQL files to claude-built-apps main (step 1), made by PManager and checked by sha256 after the push.
+3. Each Supabase admin `sql` run: the pre-check, the migration, the post-check and the cleanup. In a rollback, `migrate.sql` again (after cleanup only) and `rollback.sql`.
+4. Opening the pull request (a paid Deploy Preview) and the merge (a paid production deploy).
+5. In a rollback, the production deploy that brings the previous version back: publishing the previous Netlify deploy, or merging a revert.
+6. When to run `cleanup.sql`: a day after the deploy is recommended.
 
 ## Tested locally, and not
 
@@ -133,30 +167,47 @@ Tested on a throwaway local PostgreSQL 16 shaped like the Supabase project:
 - other apps' tables in `public` and in another schema;
 - UpvoteMe's tables created by `prisma db push` from the schema before the move, with made-up rows.
 
-`local-test/run.sh` runs the whole sequence:
+`local-test/run.sh` runs the files as the Supabase admin workflow does (`as-runner.mjs`: the whole file as one query, only the returned rows shown, errors cut at 300 characters). Any unexpected result stops it.
 
 - `precheck.sql` gives GO.
-- `migrate.sql` refuses, and changes nothing, when:
+- `precheck.sql` says STOP:
+  - after `anon` read a table ("1 Data API statement(s)");
+  - right after a statistics reset ("no statement on the eight by postgres recorded since ...");
+  - without `pg_read_all_stats` ("could not read"; "cannot read other roles' statements").
+
+  It says GO again once the app has run and the role is back.
+- `migrate.sql` refuses, changes nothing, and names the problem in 93 to 136 characters, when:
   - a function elsewhere names a table;
   - another app's table has a foreign key to `User`;
   - a column type differs;
   - another role has a grant;
-  - the live app holds a lock for more than 5 seconds.
-- `migrate.sql` moves the 8 tables, and a second run moves 0.
-- `postcheck.sql` gives PASS. Its reads as `anon` and `authenticated` are refused, and a deliberate grant to `anon` makes it fail.
+  - a policy is on `Topic`;
+  - a trigger is on `Vote`;
+  - a lock is held through all 10 tries.
+
+  The pre-check says STOP for the grant, the policy and the trigger too.
+- **Under steady traffic** (`live-check.mjs`: four workers through the old client, one pool kept open), 15 runs each of `migrate.sql` and `rollback.sql`, and one of `cleanup.sql` under the new client. No app call failed, and every run went through.
+- `migrate.sql` moves the 8 tables: its first row reads `result | moved 8 table(s) now ...`. A second run, while the app holds a write transaction open, moves 0, takes no exclusive lock and returns in about 0.3 s.
+- `postcheck.sql`:
+  - gives PASS, with 32 reads refused;
+  - gives FAIL on a deliberate table grant to `anon`;
+  - stops with "postcheck.sql FAIL: anon can read ..." when `anon` also has usage on the schema;
+  - gives FAIL with "not run: postgres may not SET ROLE anon" when `postgres` may not switch to `anon`.
 - Between the migration and the deploy, the clients before and after the change both work.
 - `cleanup.sql` drops the views. After it, only the new client works.
-- `rollback.sql` works after cleanup, and before cleanup with the views present. After it, `precheck.sql` gives GO again with the same counts.
+- **Rollback after cleanup without a gap:** `migrate.sql` again recreates the 8 views, and the old client works again. Then `rollback.sql` moves the tables back and `precheck.sql` gives GO with the same counts.
+- `rollback.sql` also works with the views present, and a second run is a no-op.
 - After the final migration, `prisma migrate diff` from the moved database to the new `schema.prisma` is empty.
-- The other apps' tables and rows are unchanged throughout.
+- The row counts end as they started (Account 2, Attachment 2, Comment 5, Session 2, Topic 2, User 3, VerificationToken 2, Vote 6). The other apps' tables and rows are unchanged throughout.
 
 Separately, the production build of this branch ran against the moved tables and passed the 9 smoke tests, a comment and votes. The build of main ran at the same time through the views and passed them too.
 
 Not tested:
 
 - production, which nobody in this workflow can read;
-- PostgreSQL 17, which production runs (local is 16);
-- the Supabase Management API's handling of these files: multi-statement text with `begin`/`commit` and `DO` blocks, which role it runs as, and that it returns the last statement's rows;
+- PostgreSQL 17, which production runs (local is 16), including MAINTAIN, which the checks cover by reading `relacl` rather than a list of privileges;
+- the Supabase Management API itself. `as-runner.mjs` sends each file the way `runFile` does, but which role the API runs as, and that it returns the last statement's rows, only the first real run (the read-only pre-check) shows;
+- real traffic: the local load is far heavier than UpvoteMe's, but it is not production's mix;
 - Supavisor;
 - Netlify's real build and publish timing;
 - Supabase's security advisor;

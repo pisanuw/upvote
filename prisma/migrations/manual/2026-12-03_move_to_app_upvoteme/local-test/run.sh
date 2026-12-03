@@ -10,9 +10,12 @@
 #
 # It creates Supabase's roles, a scratch database (SIM_DB, default upv_sim),
 # UpvoteMe's tables in public with `prisma db push` from the schema before
-# the move, other apps' objects and made-up rows, then runs precheck,
-# migrate, postcheck, cleanup and rollback in the release order, the
-# refusals, and the app's database calls with the clients before and after.
+# the move, other apps' objects and made-up rows. Then it runs the files as
+# the Supabase admin workflow would (as-runner.mjs: one query, only the
+# returned rows), in the release order, with the refusals, the pre-check's
+# blind spots, the post-check's failures, the moves under steady traffic
+# (live-check.mjs), and the app's database calls with the clients before
+# and after. Any unexpected result stops it with exit 1.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -21,18 +24,41 @@ ROOT=$(cd "$MOVE/../../../.." && pwd)
 PGHOST=${PGHOST:-localhost}
 PGPORT=${PGPORT:-54329}
 DB=${SIM_DB:-upv_sim}
+LIVE_ROUNDS=${LIVE_ROUNDS:-5}
 case "$PGHOST" in
-  localhost | 127.0.0.1 | /*) ;;
+  localhost | 127.0.0.1) ;;
   *) echo "run.sh runs against a local Postgres only, not $PGHOST" >&2; exit 2 ;;
 esac
 export PGHOST PGPORT
 URL="postgresql://postgres@$PGHOST:$PGPORT/$DB"
 ADMIN=(psql -X -q -v ON_ERROR_STOP=1 -U supabase_admin)
-APP=(psql -X -v ON_ERROR_STOP=1 -P pager=off -U postgres -d "$DB")
+APP=(psql -X -q -v ON_ERROR_STOP=1 -P pager=off -U postgres -d "$DB")
 SIM="$ROOT/node_modules/.upv-sim"
+mkdir -p "$SIM"
+OUT="$SIM/out.txt"
 
 step() { printf '\n=== %s ===\n' "$*"; }
-sql() { "${APP[@]}" -f "$MOVE/$1" 2>&1 | grep -v '^\(BEGIN\|SET\|DO\|COMMIT\)$'; }
+# run <file>: as the admin workflow shows it.
+run() { node "$HERE/as-runner.mjs" "$URL" "$MOVE/$1"; }
+# expect <regex> <command...>: the command succeeds and its output matches.
+expect() {
+  local pattern=$1; shift
+  if ! "$@" > "$OUT" 2>&1; then cat "$OUT"; echo "UNEXPECTED: it failed"; exit 1; fi
+  if ! grep -Eq -- "$pattern" "$OUT"; then cat "$OUT"; echo "UNEXPECTED: no line matches /$pattern/"; exit 1; fi
+  grep -E -- "$pattern" "$OUT" | cut -c1-230
+}
+# expect_fail <regex> <command...>: the command fails, its output matches,
+# and an error message fits in the workflow's 300 characters.
+expect_fail() {
+  local pattern=$1; shift
+  if "$@" > "$OUT" 2>&1; then cat "$OUT"; echo "UNEXPECTED: it worked"; exit 1; fi
+  if ! grep -Eq -- "$pattern" "$OUT"; then cat "$OUT"; echo "UNEXPECTED: failed, but no line matches /$pattern/"; exit 1; fi
+  local n
+  n=$(grep -Eo 'ERROR \(([0-9]+) characters\)' "$OUT" | grep -Eo '[0-9]+' | head -1 || true)
+  if [ -n "$n" ] && [ "$n" -ge 300 ]; then cat "$OUT"; echo "UNEXPECTED: error of $n characters"; exit 1; fi
+  grep -E -- "$pattern" "$OUT" | head -2 | cut -c1-230
+  echo "(failed, as it should)"
+}
 counts() {
   "${APP[@]}" -At -c "select string_agg(n.nspname || '.' || c.relname || '=' ||
       (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', n.nspname, c.relname), false, true, '')))[1]::text, ' ' order by c.relname)
@@ -43,16 +69,21 @@ counts() {
 app() { # app <before|after>: the app's database calls with that client
   local dir=client
   [ "$1" = before ] && dir=client-before
-  local out status=0
-  out=$(node "$HERE/app-check.mjs" "$ROOT/node_modules/.prisma/$dir" "$URL" 2>&1) || status=$?
-  printf '%s\n' "$out" | tr -d '\n' | sed 's/  */ /g'
-  echo
-  return "$status"
+  node "$HERE/app-check.mjs" "$ROOT/node_modules/.prisma/$dir" "$URL" | tr -d '\n' | sed 's/  */ /g' | cut -c1-200
+  return "${PIPESTATUS[0]}"
 }
-expect_fail() {
-  if "$@" > "$SIM/out.txt" 2>&1; then cat "$SIM/out.txt"; echo "UNEXPECTED: it worked"; exit 1; fi
-  grep -o 'ERROR: .*\|FAIL [^:]*\|The table `[^`]*` does not exist\|relation "[^"]*" does not exist' "$SIM/out.txt" | head -2 || true
-  echo "(failed, as it should)"
+# live <before|after> <file> <done-regex>: run the file under steady traffic
+# from that client until its result matches (at most 4 tries; a try that
+# gives up on a lock changes nothing). Any failed app call stops the test.
+live() {
+  local dir=client tries
+  [ "$1" = before ] && dir=client-before
+  for tries in 1 2 3 4; do
+    node "$HERE/live-check.mjs" "$ROOT/node_modules/.prisma/$dir" "$URL" "$MOVE/$2" | tee "$OUT" | cut -c1-260
+    grep -Eq -- "$3" "$OUT" && return 0
+    grep -q '"sql":"error: [a-z]*\.sql: no lock on' "$OUT" || { echo "UNEXPECTED result"; exit 1; }
+  done
+  echo "UNEXPECTED: no success in 4 tries"; exit 1
 }
 
 step "Supabase-like roles and a fresh database $DB"
@@ -64,100 +95,157 @@ do $$ begin
   if not exists (select from pg_roles where rolname = 'authenticated') then create role authenticated nologin noinherit; end if;
   if not exists (select from pg_roles where rolname = 'service_role') then create role service_role nologin noinherit bypassrls; end if;
   if not exists (select from pg_roles where rolname = 'authenticator') then create role authenticator login noinherit; end if;
+  if not exists (select from pg_roles where rolname = 'other_app') then create role other_app nologin; end if;
 end $$;
+set client_min_messages = warning;
 grant anon, authenticated, service_role to authenticator;
-grant anon, authenticated, service_role to postgres;
+grant anon, authenticated, service_role to postgres with set true;
 SQL
-"${ADMIN[@]}" -d postgres -c "drop database if exists $DB" -c "create database $DB" -c "grant all on database $DB to postgres"
-"${ADMIN[@]}" -d "$DB" -f "$HERE/supabase-sim.sql" 2>&1 | grep -v 'wal_level\|HINT' || true
+"${ADMIN[@]}" -d postgres -c "set client_min_messages = warning" -c "drop database if exists $DB" -c "create database $DB" -c "grant all on database $DB to postgres"
+if ! "${ADMIN[@]}" -d "$DB" -f "$HERE/supabase-sim.sql" > "$SIM/setup.log" 2>&1; then cat "$SIM/setup.log"; exit 1; fi
+"${ADMIN[@]}" -d "$DB" -Atc "select 'pg_stat_statements ' || extversion from pg_extension where extname = 'pg_stat_statements'"
 
 step "Before the move: prisma db push of the schema without app_upvoteme, as postgres"
-mkdir -p "$SIM"
 sed '/@@schema(/d; /^  schemas  = /d; /^\/\/ /d' "$ROOT/prisma/schema.prisma" > "$SIM/before.prisma"
 sed 's#^  engineType = "library"#&\n  output     = "../.prisma/client-before"#' "$SIM/before.prisma" > "$SIM/before-client.prisma"
 (cd "$ROOT" && DATABASE_URL="$URL" npx prisma db push --schema "$SIM/before.prisma" 2>&1 | grep -i 'in sync\|error')
 (cd "$ROOT" && DATABASE_URL= npx prisma generate --schema "$SIM/before-client.prisma" 2>&1 | grep Generated)
 (cd "$ROOT" && DATABASE_URL= npx prisma generate 2>&1 | grep Generated)
-"${APP[@]}" -q -f "$HERE/seed.sql"
+"${APP[@]}" -f "$HERE/seed.sql"
 counts
 
 step "1. precheck.sql"
-sql precheck.sql
+run precheck.sql
+expect 'verdict \| GO' run precheck.sql > /dev/null
 
 step "The app before the move: old client works, new client cannot (no app_upvoteme yet)"
 app before
-expect_fail app after
+expect_fail 'app_upvoteme\.User` does not exist' app after
 
-step "migrate.sql refuses when a function elsewhere names a table"
-"${APP[@]}" -q -c "create function wcv.peek() returns bigint language sql as \$\$ select count(*) from public.\"Topic\" \$\$"
-expect_fail "${APP[@]}" -f "$MOVE/migrate.sql"
-"${APP[@]}" -q -c "drop function wcv.peek()"
-
-step "migrate.sql refuses when another app's table has a foreign key to User"
-"${APP[@]}" -q -c "create table wcv.links (user_id text references public.\"User\"(id))"
-expect_fail "${APP[@]}" -f "$MOVE/migrate.sql"
-"${APP[@]}" -q -c "drop table wcv.links"
-
-step "migrate.sql refuses when a column differs from prisma/schema.prisma"
-"${APP[@]}" -q -c "alter table public.\"Vote\" alter column value type bigint"
-expect_fail "${APP[@]}" -f "$MOVE/migrate.sql"
-"${APP[@]}" -q -c "alter table public.\"Vote\" alter column value type integer"
-
-step "migrate.sql refuses when another role has grants on a table (the app might connect as it)"
-"${ADMIN[@]}" -d postgres -c "do \$\$ begin if not exists (select from pg_roles where rolname = 'other_app') then create role other_app nologin; end if; end \$\$"
-"${APP[@]}" -q -c "grant select on public.\"Topic\" to other_app"
-expect_fail "${APP[@]}" -f "$MOVE/migrate.sql"
-"${APP[@]}" -At -f "$MOVE/precheck.sql" | grep -E '^(context\|grantees|verdict)'
-"${APP[@]}" -q -c "revoke select on public.\"Topic\" from other_app"
-
-step "migrate.sql gives up after 5 s when the live app holds a lock, and changes nothing"
-"${APP[@]}" -q -c "begin; lock table public.\"Topic\" in access share mode; select pg_sleep(8); commit;" > /dev/null &
+step "migrate.sql refuses, changing nothing, when ..."
+echo "... a function elsewhere names a table:"
+"${APP[@]}" -c "create function wcv.peek() returns bigint language sql as \$\$ select count(*) from public.\"Topic\" \$\$"
+expect_fail 'STOP, nothing changed .*functions name them: wcv.peek' run migrate.sql
+"${APP[@]}" -c "drop function wcv.peek()"
+echo "... another app's table has a foreign key to User:"
+"${APP[@]}" -c "create table wcv.links (user_id text references public.\"User\"(id))"
+expect_fail 'STOP, nothing changed .*foreign keys cross the boundary' run migrate.sql
+"${APP[@]}" -c "drop table wcv.links"
+echo "... a column differs from prisma/schema.prisma:"
+"${APP[@]}" -c "alter table public.\"Vote\" alter column value type bigint"
+expect_fail 'STOP, nothing changed .*Vote: columns missing or of another type: value' run migrate.sql
+"${APP[@]}" -c "alter table public.\"Vote\" alter column value type integer"
+echo "... another role has a grant (the app might connect as it); the pre-check says STOP too:"
+"${APP[@]}" -c "grant select on public.\"Topic\" to other_app"
+expect_fail 'STOP, nothing changed .*other roles have grants \(other_app\)' run migrate.sql
+expect 'verdict \| STOP \| .*other roles have grants \(other_app\)' run precheck.sql
+"${APP[@]}" -c "revoke select on public.\"Topic\" from other_app"
+echo "... a policy is on one of the eight; the pre-check says STOP too:"
+"${APP[@]}" -c "create policy someone_elses on public.\"Topic\" for select to anon using (true)"
+expect_fail 'STOP, nothing changed .*policies on Topic' run migrate.sql
+expect 'verdict \| STOP \| .*policies on Topic' run precheck.sql
+"${APP[@]}" -c "drop policy someone_elses on public.\"Topic\""
+echo "... a trigger is on one of the eight; the pre-check says STOP too:"
+"${APP[@]}" -c "create function wcv.noop() returns trigger language plpgsql as \$\$ begin return new; end \$\$" \
+  -c "create trigger noop before insert on public.\"Vote\" for each row execute function wcv.noop()"
+expect_fail 'STOP, nothing changed .*triggers on Vote.noop' run migrate.sql
+expect 'verdict \| STOP \| .*triggers on the eight: Vote.noop' run precheck.sql
+"${APP[@]}" -c "drop trigger noop on public.\"Vote\"" -c "drop function wcv.noop()"
+echo "... the app holds a lock through all 10 tries (0.8 s each, 0.1 to 0.5 s apart):"
+"${APP[@]}" -c "begin; lock table public.\"Vote\" in access share mode; select pg_sleep(16); commit;" > /dev/null &
 LOCKER=$!
-sleep 1
-expect_fail "${APP[@]}" -f "$MOVE/migrate.sql"
+sleep 0.5
+expect_fail 'migrate.sql: no lock on Vote within 800 ms, 10 tries .*nothing changed, run it again' run migrate.sql
 wait "$LOCKER"
+expect '^no app_upvoteme$' "${APP[@]}" -At -c "select coalesce((select nspname from pg_namespace where nspname = 'app_upvoteme'), 'no app_upvoteme')"
+counts
+
+step "precheck.sql says STOP when the statistics show Data API use, or cannot show it"
+echo "... a Data API role read a table:"
+"${APP[@]}" -c "set role anon" -c "select count(*) from public.\"Topic\"" > /dev/null
+expect 'verdict \| STOP \| 1 Data API statement\(s\) used them' run precheck.sql
+echo "... the statistics were just reset (no statement by the app since):"
+"${ADMIN[@]}" -d "$DB" -c "select extensions.pg_stat_statements_reset()" > /dev/null
+expect 'statements on them by the owner \| postgres: 0 \(no evidence\)|verdict \| STOP \| no statement on the eight by postgres recorded since' run precheck.sql
+echo "... the app's traffic is back:"
+app before > /dev/null
+expect 'statements on them by the owner \| postgres: [1-9]|verdict \| GO' run precheck.sql
+echo "... postgres may not read other roles' statements (no pg_read_all_stats):"
+"${ADMIN[@]}" -d "$DB" -c "revoke pg_read_all_stats from postgres"
+expect "Data API statements \| could not read|verdict \| STOP \| cannot read other roles' statements" run precheck.sql
+"${ADMIN[@]}" -d "$DB" -c "grant pg_read_all_stats to postgres"
+expect 'verdict \| GO' run precheck.sql
+
+step "migrate.sql and rollback.sql under steady traffic from the live (old) version, $LIVE_ROUNDS times each"
+for i in $(seq 1 "$LIVE_ROUNDS"); do
+  live before migrate.sql '"sql":"ok: result \| moved 8 table'
+  live before rollback.sql '"sql":"ok: result \| moved 8 table\(s\) back'
+done
 counts
 
 step "2. migrate.sql"
-sql migrate.sql
-step "migrate.sql again (no-op)"
-sql migrate.sql | grep NOTICE
+expect 'result \| moved 8 table\(s\) now|view in public: yes' run migrate.sql
+echo "... again, while the app has a write transaction open: no lock taken, done at once"
+"${APP[@]}" -c "begin; lock table app_upvoteme.\"Vote\" in row exclusive mode; lock table app_upvoteme.\"Topic\" in row exclusive mode; select pg_sleep(3); commit;" > /dev/null &
+LOCKER=$!
+sleep 0.5
+START=$(date +%s%N)
+expect 'result \| moved 0 table\(s\) now; 8 already in app_upvoteme; views created 0' run migrate.sql
+MS=$(( ($(date +%s%N) - START) / 1000000 ))
+echo "took $MS ms"
+[ "$MS" -lt 1500 ] || { echo "UNEXPECTED: the no-op run waited"; exit 1; }
+wait "$LOCKER"
 
 step "3. postcheck.sql (views still in public)"
-sql postcheck.sql
+run postcheck.sql
+expect 'verdict \| PASS' run postcheck.sql > /dev/null
+echo "... fails on a deliberate table grant to anon:"
+"${APP[@]}" -c "grant select on app_upvoteme.\"Topic\" to anon"
+expect 'Data API access: anon|verdict \| FAIL \| 1 table\(s\) with anon access' run postcheck.sql
+echo "... and, with usage on the schema too, the read as anon goes through:"
+"${APP[@]}" -c "grant usage on schema app_upvoteme to anon"
+expect_fail 'postcheck.sql FAIL: anon can read app_upvoteme."Topic"' run postcheck.sql
+"${APP[@]}" -c "revoke usage on schema app_upvoteme from anon" -c "revoke select on app_upvoteme.\"Topic\" from anon"
+echo "... fails, not 'refused', when postgres may not SET ROLE anon:"
+"${ADMIN[@]}" -d "$DB" -c "grant anon to postgres with set false"
+expect 'reads as anon and authenticated \| not run: postgres may not SET ROLE anon|verdict \| FAIL \| access test not run' run postcheck.sql
+"${ADMIN[@]}" -d "$DB" -c "grant anon to postgres with set true"
+expect 'reads as anon and authenticated \| passed: 32 read|verdict \| PASS' run postcheck.sql
 
 step "Between migrate and deploy: the live (old) client works through the views; the new client works"
 app before
 app after
 
-step "4. cleanup.sql (after the new version is live)"
-sql cleanup.sql
-step "postcheck.sql after cleanup"
-sql postcheck.sql | grep -E 'verdict|views the move|reads as'
-step "After cleanup: the new client works, the old one no longer does"
+step "4. cleanup.sql under traffic from the new version"
+live after cleanup.sql '"sql":"ok: result \| dropped 8 view'
+expect 'reads as anon and authenticated \| passed: 16|views the move left in public \| 0 of 8|verdict \| PASS' run postcheck.sql
+echo "... the new client works, the old one no longer does"
 app after
-expect_fail app before
+expect_fail 'public\.User` does not exist' app before
 counts
 
-step "rollback.sql after cleanup"
-sql rollback.sql
-step "precheck.sql after rollback"
-sql precheck.sql | grep -E '^ table|verdict'
-step "The old client works again"
+step "Rollback after cleanup, without a gap: migrate.sql brings the views back, the old version works, then rollback.sql"
+expect 'result \| moved 0 table\(s\) now; 8 already in app_upvoteme; views created 8' run migrate.sql
 app before
+expect 'result \| moved 8 table\(s\) back to public|schema app_upvoteme dropped' run rollback.sql
+expect 'verdict \| GO' run precheck.sql
+app before
+counts
 
-step "migrate.sql, then rollback.sql while the views are still there"
-sql migrate.sql | grep NOTICE
-sql rollback.sql | grep -E 'NOTICE|rows\)'
-sql rollback.sql | grep NOTICE
-sql precheck.sql | grep verdict
+step "migrate.sql, then rollback.sql while the views are there, then rollback.sql again (no-op)"
+expect 'result \| moved 8 table\(s\) now' run migrate.sql
+expect 'result \| moved 8 table\(s\) back to public .*dropped 8 view' run rollback.sql
+expect 'result \| moved 0 table\(s\) back to public; dropped 0 view' run rollback.sql
+expect 'verdict \| GO' run precheck.sql
 
 step "Final: migrate.sql, cleanup.sql, postcheck.sql"
-sql migrate.sql | grep NOTICE
-sql cleanup.sql | grep NOTICE
-sql postcheck.sql | grep -E '^ table|verdict'
+expect 'result \| moved 8 table\(s\) now' run migrate.sql
+expect 'result \| dropped 8 view' run cleanup.sql
+expect 'table \| (Account|Attachment|Comment|Session|Topic|User|VerificationToken|Vote) \||verdict \| PASS' run postcheck.sql
 app after
 counts
 
 step "prisma migrate diff from the moved database to prisma/schema.prisma (empty: they match)"
 (cd "$ROOT" && DATABASE_URL="$URL" npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script --exit-code 2>&1 | grep -- '^--')
+echo
+echo "All checks passed."

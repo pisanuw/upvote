@@ -20,7 +20,8 @@ set local statement_timeout = '60s';
 
 -- Try to read every table (and every view the move left in public) as anon
 -- and as authenticated. Each try must fail for lack of privilege; a read
--- that works stops the check with an error.
+-- that works stops the check with an error. If this role may not switch to
+-- anon or authenticated at all, the test is "not run" and the verdict FAIL.
 do $access$
 declare
   names constant text[] := array['Topic', 'Comment', 'Vote', 'Attachment', 'User', 'Account', 'Session', 'VerificationToken'];
@@ -31,8 +32,8 @@ declare
   tried int := 0;
 begin
   foreach r in array array['anon', 'authenticated'] loop
-    if not exists (select 1 from pg_roles where rolname = r) or not pg_has_role(current_user, r, 'MEMBER') then
-      perform set_config('upvoteme.access_test', 'not run: ' || current_user || ' cannot act as ' || r, true);
+    if not exists (select 1 from pg_roles where rolname = r) then
+      perform set_config('upvoteme.access_test', 'not run: no role ' || r, true);
       return;
     end if;
     foreach t in array names loop
@@ -41,16 +42,22 @@ begin
         -- In public, only the move's own views (a table there is reported below).
         continue when target like 'public.%'
           and coalesce(obj_description(to_regclass(target), 'pg_class'), '') not like 'UpvoteMe schema move:%';
+        -- Switching role is its own step: a refusal here is not a refused read.
         begin
           execute format('set local role %I', r);
+        exception when insufficient_privilege then
+          perform set_config('upvoteme.access_test', 'not run: ' || current_user || ' may not SET ROLE ' || r, true);
+          return;
+        end;
+        begin
           execute format('select count(*) from %s', target);
           readable := true;
-          reset role;
         exception when insufficient_privilege then
           readable := false;
         end;
+        reset role;
         if readable then
-          raise exception 'UpvoteMe post-check: % can read %', r, target;
+          raise exception 'postcheck.sql FAIL: % can read %', r, target;
         end if;
         tried := tried + 1;
       end loop;
@@ -75,12 +82,18 @@ expected_cols as (
   select e.tbl, split_part(c, ':', 1) as col, split_part(c, ':', 2) as typ, split_part(c, ':', 3) = 'nn' as notnull
   from expected e, regexp_split_to_table(e.cols, ';\s*') as c
 ),
+-- Data API access is read from relacl, so every privilege counts (MAINTAIN
+-- on PostgreSQL 17 too): an entry for the role, or for PUBLIC, which every
+-- role has; has_table_privilege adds what a role gets through membership.
 app as (
   select c.oid, c.relname as tbl, c.relrowsecurity as rls, c.relforcerowsecurity as forced, c.relacl,
     (select count(*) from pg_policy p where p.polrelid = c.oid) as policies,
-    has_table_privilege('anon', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') as anon,
-    has_table_privilege('authenticated', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') as authenticated,
-    has_table_privilege('service_role', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') as service_role
+    exists (select 1 from aclexplode(c.relacl) a where a.grantee = 0 or a.grantee = (select oid from pg_roles where rolname = 'anon'))
+      or has_table_privilege('anon', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') as anon,
+    exists (select 1 from aclexplode(c.relacl) a where a.grantee = 0 or a.grantee = (select oid from pg_roles where rolname = 'authenticated'))
+      or has_table_privilege('authenticated', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') as authenticated,
+    exists (select 1 from aclexplode(c.relacl) a where a.grantee = 0 or a.grantee = (select oid from pg_roles where rolname = 'service_role'))
+      or has_table_privilege('service_role', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') as service_role
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
   where n.nspname = 'app_upvoteme' and c.relkind in ('r', 'p')
 ),
@@ -114,8 +127,8 @@ facts as (
     (select string_agg(tbl || ' (' || relkind || ')', ', ') from pub where relkind <> 'v' or not ours) as public_other,
     (select count(*) from pub where relkind = 'v' and ours) as n_views,
     (select count(*) from pub where relkind = 'v' and ours and (not invoker
-       or has_table_privilege('anon', format('public.%I', tbl), 'SELECT, INSERT, UPDATE, DELETE')
-       or has_table_privilege('authenticated', format('public.%I', tbl), 'SELECT, INSERT, UPDATE, DELETE'))) as n_bad_views,
+       or exists (select 1 from aclexplode(pub.relacl) a, pg_roles r
+                  where a.grantee = 0 or (a.grantee = r.oid and r.rolname in ('anon', 'authenticated', 'service_role'))))) as n_bad_views,
     (select string_agg(p.oid::regprocedure::text, ', ') from pg_proc p
        where p.pronamespace = (select oid from pg_namespace where nspname = 'app_upvoteme') and p.prosecdef
          and not exists (select 1 from unnest(coalesce(p.proconfig, '{}'::text[])) cfg where cfg like 'search_path=%')) as definers,
@@ -137,8 +150,12 @@ fail as (
     case when f.n_public_other > 0 then 'public still holds: ' || f.public_other end,
     case when f.n_bad_views > 0 then f.n_bad_views || ' view(s) in public without security_invoker or with Data API grants' end,
     case when f.definers is not null then 'security definer without a fixed search_path: ' || f.definers end,
-    case when has_schema_privilege('anon', 'app_upvoteme', 'USAGE') or has_schema_privilege('authenticated', 'app_upvoteme', 'USAGE')
-      or has_schema_privilege('service_role', 'app_upvoteme', 'USAGE') then 'a Data API role has usage on app_upvoteme' end,
+    case when f.has_schema = 0 then null
+      when has_schema_privilege('anon', 'app_upvoteme', 'USAGE') or has_schema_privilege('authenticated', 'app_upvoteme', 'USAGE')
+      or has_schema_privilege('service_role', 'app_upvoteme', 'USAGE')
+      or exists (select 1 from pg_namespace s, aclexplode(s.nspacl) a, pg_roles r where s.nspname = 'app_upvoteme'
+                 and (a.grantee = 0 or (a.grantee = r.oid and r.rolname in ('anon', 'authenticated', 'service_role'))))
+      then 'a Data API role or PUBLIC has a grant on schema app_upvoteme' end,
     case when f.pgrst_schemas like '%app_upvoteme%' then 'app_upvoteme is in PostgREST''s db_schemas' end,
     case when f.access_test not like 'passed%' then 'access test ' || f.access_test end
   ], null) as reasons

@@ -4,12 +4,21 @@
 -- What it does:
 --   1. Stops unless each of the eight is UpvoteMe's: the pre-check's
 --      structural tests again (columns, one owner, no other role's grants,
---      no foreign key, view, policy, trigger, function or cron job outside
---      the eight refers to them). The pre-check's evidence (Data API
---      traffic, account providers) is its own. A table already in
---      app_upvoteme counts as moved, so a second run changes nothing.
---   2. Creates schema app_upvoteme, owned by the tables' owner.
---   3. Moves each table with ALTER TABLE ... SET SCHEMA: the rows, indexes,
+--      no policy or trigger on them, no foreign key, view, policy, trigger,
+--      function or cron job outside the eight refers to them). The
+--      pre-check's evidence (Data API traffic, account providers) is its
+--      own. A refusal names the first problem; precheck.sql lists them all.
+--   2. Takes all the locks it needs before changing anything, children
+--      before parents (Vote, Attachment, Comment, Topic, Account, Session,
+--      User, VerificationToken), the order in which the app's writes take
+--      them, and waits at most 800 ms in all (or 4/5 of deadlock_timeout,
+--      if that is less). So it gives up before PostgreSQL's deadlock check
+--      could cancel one of the app's statements instead. A try that runs
+--      out of time lets go of every lock, waits 0.1 to 0.5 s and tries
+--      again, up to 10 times; then it stops with nothing changed: run it
+--      again.
+--   3. Creates schema app_upvoteme, owned by the tables' owner, and moves
+--      each table with ALTER TABLE ... SET SCHEMA: the rows, indexes,
 --      constraints and foreign keys go with it; nothing is copied. (The
 --      eight have no enum types and no sequences: ids are cuids.)
 --   4. Row level security on for every table (it already is), no policy,
@@ -17,24 +26,27 @@
 --      revoked. The schema is not exposed to the Data API. Only the owner,
 --      postgres, which the app connects as, reaches the tables: as owner,
 --      and with BYPASSRLS, it is not subject to row level security.
---   5. Leaves in public, for each moved table, a view with the same name
+--   5. Leaves in public, for each table, a view with the same name
 --      (security_invoker, no grants to anon, authenticated or service_role),
---      so the app version still live, which names public."Topic" and so on,
---      keeps working until the version that names app_upvoteme is live.
---      cleanup.sql drops these views.
+--      so the app version that names public."Topic" and so on keeps working
+--      until the version that names app_upvoteme is live. cleanup.sql drops
+--      these views; running this file again brings them back (for a
+--      rollback after cleanup, docs/schema-move.md).
 --
--- Run as postgres (Supabase admin workflow `sql`, or the SQL editor) after
--- precheck.sql said GO. It waits at most 5 seconds for each table's lock
--- (the live app holds short locks); if it gives up, nothing has changed and
--- it can run again.
+-- A second run moves nothing and takes no exclusive lock: it only puts back
+-- a missing view, row level security or a revoked grant.
+--
+-- The last statement returns the result: a row "result" ("moved 8 table(s)
+-- now ...") and one row per table. Run as postgres (Supabase admin workflow
+-- `sql`, or the SQL editor) after precheck.sql said GO.
 
 begin;
-set local lock_timeout = '5s';
 set local statement_timeout = '60s';
 
 do $migrate$
 declare
   names constant text[] := array['Topic', 'Comment', 'Vote', 'Attachment', 'User', 'Account', 'Session', 'VerificationToken'];
+  lock_order constant text[] := array['Vote', 'Attachment', 'Comment', 'Topic', 'Account', 'Session', 'User', 'VerificationToken'];
   expected constant text[] := array[
     'id:text:nn; title:text:nn; description:text:null; shortCode:text:nn; adminCode:text:nn; requiresAuthForVoting:boolean:nn; adminOwnerUserId:text:null; isLocked:boolean:nn; lastActivityAt:timestamp without time zone:nn; createdAt:timestamp without time zone:nn; updatedAt:timestamp without time zone:nn',
     'id:text:nn; topicId:text:nn; parentId:text:null; authorName:text:nn; body:text:nn; createdAt:timestamp without time zone:nn; updatedAt:timestamp without time zone:nn',
@@ -46,9 +58,14 @@ declare
     'identifier:text:nn; token:text:nn; expires:timestamp without time zone:nn'
   ];
   name_re constant text := '"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"';
+  data_api constant oid[] := array(select oid from pg_roles where rolname in ('anon', 'authenticated', 'service_role'));
   problems text[] := '{}';
   oids oid[] := '{}';
   to_move text[] := '{}';
+  need_rls text[] := '{}';
+  to_lock text[] := '{}';
+  views_made text[] := '{}';
+  revoked text[] := '{}';
   t text;
   i int;
   rel oid;
@@ -59,6 +76,11 @@ declare
   owners text[];
   bad text;
   n int;
+  budget_ms int;
+  left_ms int;
+  started timestamptz;
+  lock_ms int := 0;
+  attempt int := 0;
 begin
   -- 1. Where each table is, and whether it is UpvoteMe's.
   for i in 1 .. array_length(names, 1) loop
@@ -77,6 +99,8 @@ begin
     oids := oids || rel;
     if in_public is not null then
       to_move := to_move || t;
+    elsif not (select relrowsecurity from pg_class where oid = in_app) then
+      need_rls := need_rls || t;
     end if;
     select string_agg(split_part(x, ':', 1), ' ') into missing
       from regexp_split_to_table(expected[i], ';\s*') as x
@@ -96,11 +120,17 @@ begin
 
   select string_agg(distinct pg_get_userbyid(a.grantee), ', ') into bad
     from pg_class c, aclexplode(c.relacl) a
-    where c.oid = any(oids) and a.grantee <> 0 and a.grantee <> c.relowner
-      and pg_get_userbyid(a.grantee) not in ('anon', 'authenticated', 'service_role');
+    where c.oid = any(oids) and a.grantee <> 0 and a.grantee <> c.relowner and a.grantee <> all(data_api);
   if bad is not null then
-    problems := problems || format('other roles have grants (%s): if the app connects as one of them, it needs usage on app_upvoteme', bad);
+    problems := problems || format('other roles have grants (%s)', bad);
   end if;
+
+  select string_agg(distinct c.relname, ', ') into bad from pg_policy p join pg_class c on c.oid = p.polrelid where p.polrelid = any(oids);
+  if bad is not null then problems := problems || ('policies on ' || bad || ' (UpvoteMe has none)'); end if;
+
+  select string_agg(c.relname || '.' || g.tgname, ', ') into bad from pg_trigger g join pg_class c on c.oid = g.tgrelid
+    where g.tgrelid = any(oids) and not g.tgisinternal;
+  if bad is not null then problems := problems || ('triggers on ' || bad || ' (UpvoteMe has none)'); end if;
 
   select string_agg(con.conrelid::regclass::text || '.' || con.conname, ', ') into bad from pg_constraint con
     where con.contype = 'f' and (con.conrelid = any(oids)) <> (con.confrelid = any(oids));
@@ -148,63 +178,117 @@ begin
   if bad is not null then problems := problems || ('public holds other objects with these names: ' || bad); end if;
 
   if cardinality(problems) > 0 then
-    raise exception 'UpvoteMe schema move stopped, nothing changed: %', array_to_string(problems, ' | ');
+    -- Short: the admin workflow shows the first 300 characters of an error.
+    raise exception using
+      message = format('migrate.sql STOP, nothing changed (%s problem(s); precheck.sql lists them): %s',
+                       cardinality(problems), left(problems[1], 150)),
+      detail = array_to_string(problems, ' | ');
   end if;
 
-  -- 2. The schema, owned by the tables' owner.
+  -- 2. Every lock first, children before parents, within the budget.
+  foreach t in array lock_order loop
+    if t = any(to_move) or t = any(need_rls) then
+      to_lock := to_lock || t;
+    end if;
+  end loop;
+  -- A try that runs out of time lets go of every lock it took, waits a
+  -- moment and starts again; after 10 tries it gives up.
+  budget_ms := least(800, (select setting::int from pg_settings where name = 'deadlock_timeout') * 4 / 5);
+  for try_no in 1 .. 10 loop
+    attempt := try_no;
+    begin
+      started := clock_timestamp();
+      foreach t in array to_lock loop
+        left_ms := greatest(1, budget_ms - (extract(epoch from clock_timestamp() - started) * 1000)::int);
+        perform set_config('lock_timeout', left_ms || 'ms', true);
+        execute format('lock table %I.%I in access exclusive mode', case when t = any(to_move) then 'public' else 'app_upvoteme' end, t);
+      end loop;
+      lock_ms := (extract(epoch from clock_timestamp() - started) * 1000)::int;
+      exit;
+    exception when lock_not_available then
+      if try_no = 10 then
+        raise exception 'migrate.sql: no lock on % within % ms, 10 tries (the site was busy); nothing changed, run it again', t, budget_ms;
+      end if;
+      perform pg_sleep(0.1 + random() * 0.4);
+    end;
+  end loop;
+  -- Everything needed is locked: nothing below should wait.
+  perform set_config('lock_timeout', '200ms', true);
+
+  -- 3. The schema, owned by the tables' owner, and the move.
   if not exists (select 1 from pg_namespace where nspname = 'app_upvoteme') then
     execute format('create schema app_upvoteme authorization %I', owner_name);
   end if;
   comment on schema app_upvoteme is 'UpvoteMe (upvoteme.hintwise.org, pisanuw/upvote): topics, comments, votes, attachments and its NextAuth tables. Only the app''s server reaches it, through Prisma as the tables'' owner; not exposed to the Data API, no grants to anon, authenticated or service_role.';
   revoke all on schema app_upvoteme from public;
-
-  -- 3. Move, and 5. leave a view behind for the version still live.
   foreach t in array to_move loop
     execute format('alter table public.%I set schema app_upvoteme', t);
+  end loop;
+
+  -- 4. Row level security on, no grants outside the owner (REVOKE takes no
+  -- table lock; ALTER TABLE does, so it runs only where needed).
+  foreach t in array to_move || need_rls loop
+    execute format('alter table app_upvoteme.%I enable row level security', t);
+  end loop;
+  foreach t in array names loop
+    if exists (select 1 from pg_class c join pg_namespace s on s.oid = c.relnamespace, aclexplode(c.relacl) a
+               where s.nspname = 'app_upvoteme' and c.relname = t and (a.grantee = 0 or a.grantee = any(data_api))) then
+      execute format('revoke all on app_upvoteme.%I from public, anon, authenticated, service_role', t);
+      revoked := revoked || t;
+    end if;
+  end loop;
+
+  -- 5. A view in public for every table that has none (all of them on the
+  -- first run; again after cleanup.sql on a later run).
+  foreach t in array names loop
+    continue when exists (select 1 from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname = t);
     execute format('create view public.%I with (security_invoker = true) as select * from app_upvoteme.%I', t, t);
     execute format('alter view public.%I owner to %I', t, owner_name);
     execute format('revoke all on public.%I from public, anon, authenticated, service_role', t);
     execute format('comment on view public.%I is %L', t,
       'UpvoteMe schema move: temporary, for the app version that names public; cleanup.sql drops it.');
+    views_made := views_made || t;
   end loop;
 
-  -- 4. Row level security on, no grants outside the owner.
+  -- The end state, checked before commit: on relacl, so that every
+  -- privilege counts (MAINTAIN on PostgreSQL 17 too).
   foreach t in array names loop
-    execute format('alter table app_upvoteme.%I enable row level security', t);
-    execute format('revoke all on app_upvoteme.%I from public, anon, authenticated, service_role', t);
-  end loop;
-
-  -- The end state, checked before commit.
-  for i in 1 .. array_length(names, 1) loop
-    t := names[i];
     select c.oid into rel from pg_class c join pg_namespace s on s.oid = c.relnamespace
       where s.nspname = 'app_upvoteme' and c.relname = t and c.relkind = 'r' and c.relrowsecurity;
     if rel is null then
-      raise exception 'UpvoteMe schema move: app_upvoteme.% missing or without row level security', t;
+      raise exception 'migrate.sql: app_upvoteme.% missing or without row level security', t;
     end if;
-    if has_table_privilege('anon', rel, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
-       or has_table_privilege('authenticated', rel, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
-       or has_table_privilege('service_role', rel, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') then
-      raise exception 'UpvoteMe schema move: a Data API role still has a privilege on app_upvoteme.%', t;
+    if exists (select 1 from pg_class c, aclexplode(c.relacl) a
+               where c.oid in (rel, to_regclass(format('public.%I', t))) and (a.grantee = 0 or a.grantee = any(data_api))) then
+      raise exception 'migrate.sql: a Data API role or PUBLIC still has a grant on %', t;
     end if;
   end loop;
-  if has_schema_privilege('anon', 'app_upvoteme', 'USAGE') or has_schema_privilege('authenticated', 'app_upvoteme', 'USAGE')
-     or has_schema_privilege('service_role', 'app_upvoteme', 'USAGE') then
-    raise exception 'UpvoteMe schema move: a Data API role has usage on app_upvoteme';
+  if exists (select 1 from pg_namespace s, aclexplode(s.nspacl) a
+             where s.nspname = 'app_upvoteme' and (a.grantee = 0 or a.grantee = any(data_api))) then
+    raise exception 'migrate.sql: a Data API role or PUBLIC has a grant on schema app_upvoteme';
   end if;
 
-  raise notice 'UpvoteMe schema move: moved % table(s) (%), owner %', cardinality(to_move), array_to_string(to_move, ', '), owner_name;
+  -- For the result rows after commit (a session setting; nothing is stored).
+  perform set_config('upvoteme.migrate', format(
+    'moved %s table(s) now%s; %s already in app_upvoteme; views created %s; grants revoked on %s; owner %s; %s',
+    cardinality(to_move), case when cardinality(to_move) > 0 then ' (' || array_to_string(to_move, ', ') || ')' else '' end,
+    8 - cardinality(to_move), cardinality(views_made), cardinality(revoked), owner_name,
+    case when cardinality(to_lock) = 0 then 'no lock needed'
+         else format('locks in %s ms on try %s (limit %s ms a try)', lock_ms, attempt, budget_ms) end), false);
 end
 $migrate$;
 
 commit;
 
-select c.relname as "table", n.nspname as schema,
-  (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', n.nspname, c.relname), false, true, '')))[1]::text::int as "rows",
-  c.relrowsecurity as rls,
-  (select count(*) from pg_policy p where p.polrelid = c.oid)::int as policies,
-  coalesce(c.relacl::text, '(owner only)') as grants,
-  to_regclass(format('public.%I', c.relname)) is not null as view_in_public
-from pg_class c join pg_namespace n on n.oid = c.relnamespace
-where n.nspname = 'app_upvoteme' and c.relkind = 'r'
-order by c.relname;
+select item, detail from (
+  select 0 as ord, 'result' as item, coalesce(current_setting('upvoteme.migrate', true), '-') as detail
+  union all
+  select 1, c.relname, n.nspname || ', '
+    || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', n.nspname, c.relname), false, true, '')))[1]::text
+    || ' row(s), RLS ' || case when c.relrowsecurity then 'on' else 'OFF' end
+    || ', ' || (select count(*) from pg_policy p where p.polrelid = c.oid) || ' polic(ies), grants ' || coalesce(c.relacl::text, '(owner only)')
+    || ', view in public: ' || case when to_regclass(format('public.%I', c.relname)) is not null then 'yes' else 'no' end
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'app_upvoteme' and c.relkind = 'r'
+) r
+order by ord, item;

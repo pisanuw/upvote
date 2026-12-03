@@ -81,14 +81,17 @@ SUPABASE_SERVICE_ROLE_KEY="[YOUR_SUPABASE_SERVICE_ROLE_KEY]"
 SUPABASE_STORAGE_BUCKET="attachments"
 ```
 
-4. On a fresh database only, create the tables in the schema `app_upvoteme`
-   (`prisma/schema.prisma`) and turn on row level security. On the shared
-   HintWise project they already exist: never run this there
-   (`docs/schema-move.md`).
+4. Create the tables in the schema `app_upvoteme` (`prisma/schema.prisma`)
+   and turn on row level security. This is for a fresh database. On the
+   shared HintWise project, never before `migrate.sql` has moved the tables
+   there (`docs/schema-move.md`); after that, a schema change follows
+   "Afterwards" in the same file. `npm run prisma:push` reads
+   `DATABASE_URL` from `.env`; psql does not, so give it the same URL:
 
 ```bash
 npm run prisma:push
-psql "$DATABASE_URL" -f prisma/migrations/manual/enable_rls.sql
+psql "postgresql://postgres:[YOUR_PASSWORD]@db.[YOUR_PROJECT_REF].supabase.co:5432/postgres" \
+  -v ON_ERROR_STOP=1 -f prisma/migrations/manual/enable_rls.sql
 ```
 
 5. Start dev server
