@@ -11,7 +11,11 @@
 -- or no statement by the app recorded since the statistics were reset), and
 -- WARN when what it sees is partial: statistics younger than 7 days,
 -- entries evicted since the reset, or GraphQL calls by the Data API roles
--- (GraphQL names no table).
+-- (GraphQL names no table). Data API statements are a STOP, except reads
+-- by anon or authenticated that got nothing: they read no table or index
+-- page, wrote nothing (no write keyword, no WAL) and returned no row beyond
+-- PostgREST's one row a call, while row level security, with no policy,
+-- holds both roles back. Those are a WARN for the owner to accept.
 -- It also records the row counts that the post-check compares with.
 --
 -- Read-only: one transaction opened read only, never committed; if the
@@ -141,13 +145,27 @@ facts as (
     -- table up for another use (a policy for the Data API, say).
     (select string_agg(distinct s.tbl, ', ') from src s join pg_policy p on p.polrelid = s.oid) as policy_tables,
     (select string_agg(s.tbl || '.' || g.tgname, ', ') from src s join pg_trigger g on g.tgrelid = s.oid and not g.tgisinternal) as triggers,
-    (select rolsuper or pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') from pg_roles where rolname = current_user) as can_read_stats
+    (select rolsuper or pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') from pg_roles where rolname = current_user) as can_read_stats,
+    -- What holds the Data API's anon and authenticated back: row level
+    -- security on every one of the eight, and neither role above it.
+    (select string_agg(tbl, ', ' order by tbl) from src where not rls) as rls_off,
+    (select string_agg(r.rolname || ' bypassrls ' || r.rolbypassrls, ', ' order by r.rolname)
+       from pg_roles r where r.rolname in ('anon', 'authenticated')) as api_roles_rls,
+    (select count(*) from pg_roles r where r.rolname in ('anon', 'authenticated')
+       and (r.rolsuper or r.rolbypassrls or coalesce((select bool_or(pg_has_role(r.oid, c.relowner, 'USAGE'))
+         from pg_class c where c.oid in (select oid from src)), false))) as n_api_unheld
 ),
 facts2 as (
   select f.*,
     (select format('%I.%I', n.nspname, i.relname) from pg_class c join pg_namespace n on n.oid = c.relnamespace
        join pg_class i on i.relnamespace = n.oid and i.relname = 'pg_stat_statements_info'
-      where c.oid = f.pss::regclass) as pss_info
+      where c.oid = f.pss::regclass) as pss_info,
+    -- Columns newer than some versions of pg_stat_statements: wal_records
+    -- (1.8, PostgreSQL 13), stats_since (1.11, PostgreSQL 17).
+    (select count(*) from pg_attribute a where f.pss is not null and a.attrelid = f.pss::regclass
+       and a.attname = 'wal_records' and not a.attisdropped) > 0 as has_wal,
+    (select count(*) from pg_attribute a where f.pss is not null and a.attrelid = f.pss::regclass
+       and a.attname = 'stats_since' and not a.attisdropped) > 0 as has_since
   from facts f
 ),
 -- Which roles ran statements on the eight since the statistics were last
@@ -155,9 +173,41 @@ facts2 as (
 -- anon, authenticated or service_role; UpvoteMe runs as the tables' owner.
 -- Other roles' statements read '<insufficient privilege>' without
 -- pg_read_all_stats, so the counts below say when they could not be read.
+--
+-- For the Data API statements, what they did, as counts: a write keyword
+-- (DML, DDL, a lock; a statement that names the table "Comment" is not a
+-- COMMENT ON, which the WAL count sees), PostgREST's form (it wraps every
+-- request in a query that returns one row, whatever the body holds), rows
+-- returned, the table and index pages read or hit (row level security with
+-- no policy plans a read as "One-Time Filter: false", which reads no page),
+-- WAL records, which of the eight each names, and when each entry was first
+-- recorded (PostgreSQL 17; there is no time of the last call).
 traffic_xml as (
   select case when f.pss is null then null else query_to_xml(format($q$
+    with api as (
+      select r.rolname, s.calls, s.rows, s.shared_blks_hit + s.shared_blks_read as pages, %8$s as wal, %9$s as since,
+        s.query ~* %10$L as is_write, (s.query ~ 'pgrst_source' and s.query ~ '_postgrest_t') as pgrst, s.query
+      from %1$s s join pg_roles r on r.oid = s.userid
+      where s.dbid = %3$s and s.query ~ %7$L
+        and r.rolname in ('anon', 'authenticated', 'service_role', 'authenticator'))
     select
+      (select string_agg(rolname || ' ' || n, ', ' order by rolname)
+       from (select rolname, count(*) as n from api group by rolname) x) as api_roles,
+      (select count(*) from api where rolname not in ('anon', 'authenticated')) as n_api_other,
+      (select count(*) from api where is_write) as n_api_write,
+      (select count(*) from api where pgrst) as n_api_pgrst,
+      (select coalesce(sum(calls), 0) from api) as api_calls,
+      (select coalesce(sum(rows), 0) from api) as api_rows,
+      (select coalesce(sum(case when pgrst then greatest(rows - calls, 0) else rows end), 0) from api) as api_rows_extra,
+      (select coalesce(sum(pages), 0) from api) as api_pages,
+      (select case when count(*) = count(wal) then coalesce(sum(wal), 0) end from api) as api_wal,
+      (select string_agg(t || ' ' || n, ', ' order by t)
+       from (select t, count(*) as n
+             from api, unnest(array['Topic', 'Comment', 'Vote', 'Attachment', 'User', 'Account', 'Session', 'VerificationToken']) t
+             where api.query ~ ('(^|[^.a-zA-Z0-9_"])"' || t || '"|"?public"?\."' || t || '"')
+             group by t) x) as api_tables,
+      (select to_char(min(since) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') from api) as api_first,
+      (select to_char(max(since) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') from api) as api_last,
       (select string_agg(rolname || ' ' || n || ' statement(s) ' || calls || ' call(s)', '; ' order by calls desc)
        from (select r.rolname, count(*) as n, sum(s.calls)::bigint as calls
              from %1$s s join pg_roles r on r.oid = s.userid
@@ -186,13 +236,31 @@ traffic_xml as (
     -- public."Topic") or with no schema ("Topic", found through
     -- search_path); never another schema's table ("wcv"."Session").
     '(^|[^.a-zA-Z0-9_"])"(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'
-      || '|"?public"?\."(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"'),
+      || '|"?public"?\."(Topic|Comment|Vote|Attachment|User|Account|Session|VerificationToken)"',
+    case when f.has_wal then 's.wal_records' else 'null::numeric' end,
+    case when f.has_since then 's.stats_since' else 'null::timestamptz' end,
+    -- A write or a lock, as a whole word in any case ("createdAt" and
+    -- "updatedAt" are not words "create" and "update").
+    '\m(insert|update|delete|merge|truncate|copy|lock|alter|drop|create|grant|revoke|call|do|execute'
+      || '|vacuum|analyze|cluster|reindex|refresh|share)\M'),
     false, true, '') end as x
   from facts2 f
 ),
 traffic as (
   select (xpath('/row/roles/text()', x))[1]::text as roles,
     (xpath('/row/n_data_api/text()', x))[1]::text::int as n_data_api,
+    (xpath('/row/api_roles/text()', x))[1]::text as api_roles,
+    (xpath('/row/n_api_other/text()', x))[1]::text::int as n_api_other,
+    (xpath('/row/n_api_write/text()', x))[1]::text::int as n_api_write,
+    (xpath('/row/n_api_pgrst/text()', x))[1]::text::int as n_api_pgrst,
+    (xpath('/row/api_calls/text()', x))[1]::text::numeric as api_calls,
+    (xpath('/row/api_rows/text()', x))[1]::text::numeric as api_rows,
+    (xpath('/row/api_rows_extra/text()', x))[1]::text::numeric as api_rows_extra,
+    (xpath('/row/api_pages/text()', x))[1]::text::numeric as api_pages,
+    (xpath('/row/api_wal/text()', x))[1]::text::numeric as api_wal,
+    (xpath('/row/api_tables/text()', x))[1]::text as api_tables,
+    (xpath('/row/api_first/text()', x))[1]::text as api_first,
+    (xpath('/row/api_last/text()', x))[1]::text as api_last,
     (xpath('/row/n_owner/text()', x))[1]::text::int as n_owner,
     (xpath('/row/n_hidden/text()', x))[1]::text::int as n_hidden,
     (xpath('/row/n_graphql/text()', x))[1]::text::int as n_graphql,
@@ -200,6 +268,23 @@ traffic as (
     (xpath('/row/reset_days/text()', x))[1]::text::int as reset_days,
     (xpath('/row/dealloc/text()', x))[1]::text::bigint as dealloc
   from traffic_xml
+),
+-- Why the Data API statements are not reads that got nothing. Any reason
+-- keeps them a STOP; with none, they are a WARN for the owner to accept.
+api_check as (
+  select array_remove(array[
+    case when coalesce(t.n_api_other, 0) > 0 then t.n_api_other
+      || ' by service_role or authenticator, which row level security does not hold back' end,
+    case when f.n_api_unheld > 0 then 'anon or authenticated is not held back by row level security' end,
+    case when f.rls_off is not null then 'RLS off on ' || f.rls_off end,
+    case when coalesce(t.n_api_write, 0) > 0 then t.n_api_write || ' with a write or lock keyword' end,
+    case when t.api_wal is null then 'WAL not recorded' when t.api_wal > 0 then t.api_wal || ' WAL record(s)' end,
+    case when coalesce(t.api_pages, 0) > 0 then t.api_pages || ' table or index page(s) read'
+      || case when current_setting('pg_stat_statements.track_planning', true) = 'on'
+           then ', planning''s included (track_planning on)' else '' end end,
+    case when coalesce(t.api_rows_extra, 0) > 0 then t.api_rows_extra || ' row(s) returned' end
+  ], null) as why
+  from facts2 f, traffic t
 ),
 -- Content evidence, as counts only: which sign-in providers the accounts
 -- use (UpvoteMe: supabase, google, email), and the shape of the
@@ -254,7 +339,8 @@ stop as (
     case when f.pss is not null and coalesce(t.n_owner, 0) = 0 then 'no statement on the eight by '
       || coalesce(f.owner_name, 'the owner') || ' recorded since ' || coalesce(t.stats_reset, 'the last reset')
       || ': no traffic evidence yet, run again after visits' end,
-    case when coalesce(t.n_data_api, 0) > 0 then t.n_data_api || ' Data API statement(s) used them' end,
+    case when coalesce(t.n_data_api, 0) > 0 and cardinality(a.why) > 0 then t.n_data_api
+      || ' Data API statement(s) used them (' || array_to_string(a.why, '; ') || ')' end,
     case when coalesce(e.n_other_providers, 0) > 0 then e.n_other_providers || ' account(s) with a provider UpvoteMe does not use' end
   ], null) as reasons,
   -- Partial evidence: the owner decides whether it is enough (docs/schema-move.md, step 2).
@@ -263,9 +349,12 @@ stop as (
       || coalesce(t.reset_days::text || ' day(s)', 'an unknown time') || ' (since ' || coalesce(t.stats_reset, '?') || '); 7 wanted' end,
     case when coalesce(t.dealloc, 0) > 0 then t.dealloc || ' statement entr(ies) evicted since the reset (pg_stat_statements.max '
       || coalesce(current_setting('pg_stat_statements.max', true), '?') || '): older traffic may be missing' end,
-    case when coalesce(t.n_graphql, 0) > 0 then t.n_graphql || ' GraphQL statement(s) by Data API roles: GraphQL names no table, so they may read these' end
+    case when coalesce(t.n_graphql, 0) > 0 then t.n_graphql || ' GraphQL statement(s) by Data API roles: GraphQL names no table, so they may read these' end,
+    case when coalesce(t.n_data_api, 0) > 0 and cardinality(a.why) = 0 then t.n_data_api
+      || ' Data API read(s) by anon or authenticated that read no table or index page, returned no row beyond'
+      || ' PostgREST''s one a call and wrote nothing: whoever sent them got no data, and after the move gets an error instead' end
   ], null) as warnings
-  from facts2 f, traffic t, evidence e
+  from facts2 f, traffic t, evidence e, api_check a
 ),
 out(ord, section, item, detail) as (
   select 10, 'context', 'connection',
@@ -364,6 +453,23 @@ out(ord, section, item, detail) as (
     case when f.pss is null or not f.can_read_stats or coalesce(t.n_hidden, 0) > 0 then 'could not read'
     else coalesce(t.n_graphql::text, '-') || ' (GraphQL names no table: not counted above)' end
   from facts2 f, traffic t
+  union all
+  select 45, 'traffic', 'Data API statements, what they did',
+    case when f.pss is null or not f.can_read_stats or coalesce(t.n_hidden, 0) > 0 then 'could not read'
+    when coalesce(t.n_data_api, 0) = 0 then 'none'
+    else 'roles ' || coalesce(t.api_roles, '-') || '; reads ' || (t.n_data_api - t.n_api_write)
+      || ', writes or locks ' || t.n_api_write || '; in PostgREST''s form ' || t.n_api_pgrst
+      || '; calls ' || t.api_calls || ', rows ' || t.api_rows || ' (beyond PostgREST''s one a call: ' || t.api_rows_extra
+      || '); table or index pages read ' || t.api_pages || ' (track_planning '
+      || coalesce(current_setting('pg_stat_statements.track_planning', true), '?') || '); WAL records '
+      || coalesce(t.api_wal::text, 'not recorded') || '; per table: ' || coalesce(t.api_tables, '-')
+      || '; entries first recorded ' || coalesce(t.api_first || ' to ' || t.api_last, 'at times not kept (pg_stat_statements before 1.11)') end
+  from facts2 f, traffic t
+  union all
+  select 46, 'traffic', 'Data API roles and row level security',
+    coalesce(f.api_roles_rls, 'no anon or authenticated role') || '; both held back by RLS: '
+    || case when f.n_api_unheld = 0 then 'yes' else 'NO' end || '; RLS off on ' || coalesce(f.rls_off, 'none')
+  from facts2 f
   union all
   select 50, 'evidence', 'Account providers', coalesce(e.providers, 'none') from evidence e
   union all

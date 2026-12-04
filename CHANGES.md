@@ -70,3 +70,4 @@ Format: `YYYY-MM-DD [type] description` (max 200 chars). Types: decision, plan, 
 2026-12-03 [code] cross-spawn 7.0.6 to 7.1.2 by an npm override (GHSA-ghv9-86vm-4v8m, via prisma > @prisma/dev > foreground-child); npm audit --omit=dev 1 to 0.
 2026-12-03 [plan] Schema move to app_upvoteme planned: SQL to check, move, recheck, clean up and roll back; Prisma @@schema; docs/schema-move.md. Released only on the owner's yes.
 2026-12-03 [plan] Schema move after review: locks first (child first, 800 ms a try, 10 tries), lock-free re-run, pre-check STOP/WARN on missing evidence, 5 s idle timeout, result rows.
+2026-12-04 [plan] Schema move pre-check: Data API reads by anon or authenticated that read no page, no row beyond PostgREST's one, no write, no WAL are a WARN; the rest stays STOP.

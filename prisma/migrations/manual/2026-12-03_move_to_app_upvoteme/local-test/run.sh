@@ -79,6 +79,13 @@ counts() {
     where c.relkind = 'r' and (c.relname ~ '^[A-Z]' or n.nspname = 'wcv' or c.relname in ('profiles', 'quizzes', 'chess_kv'))
       and n.nspname in ('public', 'app_upvoteme', 'wcv')"
 }
+pgrst_read() { # pgrst_read <table>: the query PostgREST sends for GET /rest/v1/<table>
+  printf 'WITH pgrst_source AS ( SELECT "public"."%s".* FROM "public"."%s" LIMIT 10 OFFSET 0 ) SELECT null::bigint AS total_result_set, pg_catalog.count(_postgrest_t) AS page_total, coalesce(json_agg(_postgrest_t), $$[]$$) AS body, nullif(current_setting($$response.headers$$, true), $$$$) AS response_headers, nullif(current_setting($$response.status$$, true), $$$$) AS response_status, $$$$ AS response_inserted FROM ( SELECT * FROM pgrst_source ) _postgrest_t' "$1" "$1"
+}
+fresh_stats() { # statistics reset, then the app's traffic, so only the next statements stand out
+  "${ADMIN[@]}" -d "$DB" -c "select extensions.pg_stat_statements_reset()" > /dev/null
+  app before > /dev/null
+}
 app() { # app <before|after>: the app's database calls with that client
   local dir=client
   [ "$1" = before ] && dir=client-before
@@ -182,7 +189,9 @@ expect 'statements on them by the owner \| postgres: 0 \(no evidence\)$' \
   'verdict \| STOP \| no statement on the eight by postgres recorded since' -- run precheck.sql
 echo "... the app's traffic is back: WARN for the short window only"
 app before > /dev/null
-expect 'statements on them by the owner \| postgres: [1-9]' 'Data API statements \| 0$' "$ONLY_WINDOW" -- run precheck.sql
+expect 'statements on them by the owner \| postgres: [1-9]' 'Data API statements \| 0$' 'Data API statements, what they did \| none$' \
+  'Data API roles and row level security \| anon bypassrls false, authenticated bypassrls false; both held back by RLS: yes; RLS off on none$' \
+  "$ONLY_WINDOW" -- run precheck.sql
 echo "... a Data API role read another schema's table of the same name: not counted"
 "${APP[@]}" -c "create table wcv.\"Session\" (id int)" -c "grant usage on schema wcv to anon" -c "grant select on wcv.\"Session\" to anon"
 "${APP[@]}" -c "set role anon" -c "select count(*) from wcv.\"Session\"" > /dev/null
@@ -194,15 +203,56 @@ echo "... a Data API role made a GraphQL call (which names no table): WARN"
 "${APP[@]}" -c "set role anon" -c "select graphql.resolve('{ topicCollection { edges { node { id } } } }')" > /dev/null
 expect 'GraphQL statements by Data API roles \| 1 ' \
   'verdict \| WARN \| go on only if the owner accepts: statistics cover 0 day.* \| 1 GraphQL statement\(s\) by Data API roles' -- run precheck.sql
-echo "... a Data API role read one of the eight: STOP"
+echo "... a Data API role read one of the eight and got a row (count(*) gives one even when it sees none): STOP"
 "${APP[@]}" -c "set role anon" -c "select count(*) from public.\"Topic\"" > /dev/null
-expect 'Data API statements \| 1$' 'verdict \| STOP \| 1 Data API statement\(s\) used them$' -- run precheck.sql
+expect 'Data API statements \| 1$' \
+  'Data API statements, what they did \| roles anon 1; reads 1, writes or locks 0; in PostgREST.s form 0; calls 1, rows 1 \(beyond PostgREST.s one a call: 1\); table or index pages read 0 \(track_planning off\); WAL records 0; per table: Topic 1; ' \
+  'verdict \| STOP \| 1 Data API statement\(s\) used them \(1 row\(s\) returned\)$' -- run precheck.sql
 echo "... postgres may not read other roles' statements (no pg_read_all_stats): STOP"
 "${ADMIN[@]}" -d "$DB" -c "select extensions.pg_stat_statements_reset()" -c "drop schema graphql cascade" > /dev/null
 app before > /dev/null
 "${ADMIN[@]}" -d "$DB" -c "revoke pg_read_all_stats from postgres"
-expect 'Data API statements \| could not read$' "verdict \| STOP \| cannot read other roles' statements" -- run precheck.sql
+expect 'Data API statements \| could not read$' 'Data API statements, what they did \| could not read$' \
+  "verdict \| STOP \| cannot read other roles' statements" -- run precheck.sql
 "${ADMIN[@]}" -d "$DB" -c "grant pg_read_all_stats to postgres"
+expect "$ONLY_WINDOW" -- run precheck.sql
+echo "... anon and authenticated read two of the eight and got nothing (RLS on, no policy), once directly"
+echo "    and once in PostgREST's form (one row a call, the JSON body): WARN, the owner decides"
+"${APP[@]}" -c "set role anon" -c "select * from public.\"Topic\"" > /dev/null
+"${APP[@]}" -c "set role authenticated" -c "$(pgrst_read Comment)" > /dev/null
+expect 'Data API statements \| 2$' \
+  'Data API statements, what they did \| roles anon 1, authenticated 1; reads 2, writes or locks 0; in PostgREST.s form 1; calls 2, rows 1 \(beyond PostgREST.s one a call: 0\); table or index pages read 0 \(track_planning off\); WAL records 0; per table: Comment 1, Topic 1; entries first recorded ' \
+  'verdict \| WARN \| go on only if the owner accepts: statistics cover 0 day\(s\) \(since [0-9T:Z-]+\); 7 wanted \| 2 Data API read\(s\) by anon or authenticated that read no table or index page, returned no row beyond PostgREST.s one a call and wrote nothing: whoever sent them got no data, and after the move gets an error instead$' \
+  -- run precheck.sql
+echo "... then anon read rows of Topic while its RLS was off (it is on again now): STOP"
+"${APP[@]}" -c "alter table public.\"Topic\" disable row level security" -c "set role anon" -c "select \"id\" from public.\"Topic\"" \
+  -c "reset role" -c "alter table public.\"Topic\" enable row level security" > /dev/null
+expect 'table \| Topic \| public, 2 row\(s\), owner postgres, RLS on, ' \
+  'Data API statements, what they did \| roles anon 2, authenticated 1; reads 3, writes or locks 0; in PostgREST.s form 1; calls 3, rows 3 \(beyond PostgREST.s one a call: 2\); table or index pages read [1-9][0-9]* ' \
+  'verdict \| STOP \| 3 Data API statement\(s\) used them \([1-9][0-9]* table or index page\(s\) read; 2 row\(s\) returned\)$' -- run precheck.sql
+echo "... the same, in PostgREST's form (its one row a call hides the rows; the pages read do not): STOP"
+fresh_stats
+"${APP[@]}" -c "alter table public.\"Vote\" disable row level security" -c "set role anon" -c "$(pgrst_read Vote)" \
+  -c "reset role" -c "alter table public.\"Vote\" enable row level security" > /dev/null
+expect 'Data API statements, what they did \| roles anon 1; reads 1, writes or locks 0; in PostgREST.s form 1; calls 1, rows 1 \(beyond PostgREST.s one a call: 0\); table or index pages read [1-9]' \
+  'verdict \| STOP \| 1 Data API statement\(s\) used them \([1-9][0-9]* table or index page\(s\) read\)$' -- run precheck.sql
+echo "... anon updated one of the eight (RLS on: no row changed, no WAL): STOP, a write"
+fresh_stats
+"${APP[@]}" -c "set role anon" -c "update public.\"Vote\" set value = value" > /dev/null
+expect 'Data API statements, what they did \| roles anon 1; reads 0, writes or locks 1; .*; WAL records 0; per table: Vote 1; ' \
+  'verdict \| STOP \| 1 Data API statement\(s\) used them \(1 with a write or lock keyword(; [1-9][0-9]* table or index page\(s\) read)?\)$' -- run precheck.sql
+echo "... service_role read one of the eight and got no row: STOP (row level security does not hold it back)"
+fresh_stats
+"${APP[@]}" -c "set role service_role" -c "select * from public.\"Topic\" where false" > /dev/null
+expect 'Data API statements, what they did \| roles service_role 1; reads 1, writes or locks 0; in PostgREST.s form 0; calls 1, rows 0 \(beyond PostgREST.s one a call: 0\); table or index pages read 0 ' \
+  'verdict \| STOP \| 1 Data API statement\(s\) used them \(1 by service_role or authenticator, which row level security does not hold back\)$' -- run precheck.sql
+echo "... RLS is off on one of the eight now, and anon read it and got no row: STOP"
+fresh_stats
+"${APP[@]}" -c "alter table public.\"Session\" disable row level security" -c "set role anon" -c "select * from public.\"Session\" where false" > /dev/null
+expect 'table \| Session \| public, 2 row\(s\), owner postgres, RLS OFF, ' 'Data API roles and row level security \| .*; RLS off on Session$' \
+  'verdict \| STOP \| 1 Data API statement\(s\) used them \(RLS off on Session\)$' -- run precheck.sql
+"${APP[@]}" -c "alter table public.\"Session\" enable row level security"
+fresh_stats
 expect "$ONLY_WINDOW" -- run precheck.sql
 echo "(Evicted entries, pg_stat_statements.max: needs a cluster started with a small max; tested by hand, see the report.)"
 

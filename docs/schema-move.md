@@ -2,6 +2,8 @@
 
 Status: planned on 3 December 2026, not released. Releasing it is a migration on production data and a deploy (T3): it needs the owner's yes, and PManager runs it.
 
+On 4 December the first production pre-check (Supabase admin run 47288489526) said STOP: 8 Data API statements by `anon`, 8 calls, since 1 September; every other row read as this plan expects. Nothing changed. The pre-check now tells Data API reads that got nothing (a WARN the owner may accept) from any other Data API traffic (still a STOP), and prints what the statements did, as counts. The changed `precheck.sql` needs a review, a new sha256 pin and a new copy into claude-built-apps (step 1) before step 2 runs again; the other four files are unchanged.
+
 ## Why
 
 UpvoteMe's eight tables (`Topic`, `Comment`, `Vote`, `Attachment`, `User`, `Account`, `Session`, `VerificationToken`) live in the `public` schema of the shared HintWise Supabase project, next to other apps' tables. The platform rule (claude-built-apps `docs/platform.md`, section 1) is one schema per app, `app_<slug>`, with row level security on every table, and no app in `public`. Generic names such as `User` and `Session` in `public` also invite a clash with the next app that wants them.
@@ -76,7 +78,7 @@ It stops (verdict STOP, and `migrate.sql` refuses with the same reasons) if any 
 - any `pg_cron` job names them;
 - a policy or a user trigger is on one of the eight. UpvoteMe has neither, so one means someone set the table up for another use, a policy for the Data API, say. Find out whose it is before going on;
 - `app_upvoteme` already holds other objects;
-- `pg_stat_statements` shows any statement in this database that names `"public"."<one of the eight>"`, run as `anon`, `authenticated`, `service_role` or `authenticator`, which would mean Data API traffic (pre-check only). PostgREST and Prisma both name the schema, so a same-named table in another schema does not count.
+- `pg_stat_statements` shows any statement in this database that names `"public"."<one of the eight>"`, run as `anon`, `authenticated`, `service_role` or `authenticator`, which would mean Data API traffic (pre-check only). PostgREST and Prisma both name the schema, so a same-named table in another schema does not count. The one exception, a WARN, is reads by `anon` or `authenticated` that got nothing (below).
 
 The Data API check is the plan's main evidence that no other client uses these tables, so the pre-check also says STOP when it cannot see that traffic (pre-check only):
 
@@ -89,11 +91,27 @@ It says WARN, and the owner decides whether the evidence is enough, when what it
 - **The window is short.** The statistics were reset less than 7 days ago, or the reset time is unknown. A client that runs weekly may not show.
 - **Entries were evicted.** `pg_stat_statements` has evicted entries since the reset (`dealloc` above 0, when more than `pg_stat_statements.max` distinct statements were seen). Older traffic may be gone, and the reset time does not show it.
 - **GraphQL calls.** The Data API roles made GraphQL calls. pg_graphql records them as `graphql.resolve(...)`, which names no table, so they are never in the Data API count. The pre-check counts them separately.
+- **Data API reads that got nothing.** Every Data API statement on the eight ran as `anon` or `authenticated`, and together they:
+  - read no table or index page (`shared_blks_hit` plus `shared_blks_read` is 0);
+  - returned no row beyond PostgREST's one row a call;
+  - wrote nothing: no write or lock keyword in their text, and no WAL record.
+
+  Also, row level security is on all eight, with no policy, and neither role is a superuser, has `BYPASSRLS` or has the owner's privileges. With no policy, PostgreSQL plans a read by such a role as `One-Time Filter: false` and reads no page, so whoever sent them got no data, and after the move gets an error instead. PostgREST wraps every request in a query that returns one row, the JSON body, so its row count cannot show an empty body; the page count can, since a read that found table rows read at least one page (tested both ways below).
+
+  Anything else is a STOP, with the reasons in brackets:
+  - a statement by `service_role` (its `BYPASSRLS` lets it read every row) or `authenticator`;
+  - a write or lock keyword, or a WAL record. A write that row level security refused, such as an `insert`, failed, and pg_stat_statements does not record failed statements;
+  - a page read: with `pg_stat_statements.track_planning` on, planning's own catalog reads may count, which fails safe;
+  - a row returned, other than PostgREST's one a call. A plain `select` under row level security returns none, but `count(*)` returns one;
+  - row level security off on one of the eight now.
+
+  The row "Data API statements, what they did" gives the counts: the roles, reads and writes, how many are in PostgREST's form, calls and rows, pages read, WAL records, how many name each table, and, on PostgreSQL 17, when the first and last entries were first recorded. pg_stat_statements keeps no time of an entry's last call. The row "Data API roles and row level security" gives each role's `BYPASSRLS` and the tables with row level security off.
 
 Two blind spots remain whatever the verdict:
 
 - GraphQL calls are counted, but which tables they read is not known;
-- `pg_stat_statements` shows nothing from before its window.
+- `pg_stat_statements` shows nothing from before its window;
+- who sent the Data API statements is not known: their text is not printed (the log is public), and pg_stat_statements keeps no client address.
 
 The second source of evidence is a search of the HintWise repositories (the local clones of every app that uses this Supabase project) for reads of the eight through the Data API with the service-role key: `.from('Topic')` and the like, `/rest/v1/Topic`, and `/graphql/v1`. Do it once before step 2. Today none are known. Only a service-role client could read the tables at all, since row level security gives `anon` and `authenticated` no rows.
 
@@ -135,9 +153,9 @@ In theory one rare case remains: a three-way cycle. An app request already waiti
 | 7 | Live check on upvoteme.hintwise.org: the same read-only requests, and no "does not exist" in the Netlify function log. Optionally the owner votes or comments once. | PManager, owner | |
 | 8 | `cleanup.sql` (`sql`, owner's approval), recommended a day after step 6 (see Rollback), then `postcheck.sql` again. | PManager | `result | dropped 8 view(s) in public (...); 8 of 8 tables in app_upvoteme`. Then the post-check: `verdict | PASS`, `passed: 16 read(s)`, `0 of 8`. |
 
-**RC1, what to read in step 2.** First `verdict`. GO goes on. WARN goes on only once the owner has accepted each named limit: a window under 7 days, evicted entries, GraphQL calls. STOP stops.
+**RC1, what to read in step 2.** First `verdict`. GO goes on. WARN goes on only once the owner has accepted each named limit in writing: a window under 7 days, evicted entries, GraphQL calls, Data API reads that got nothing. STOP stops.
 
-In the release request, tell the owner the pre-check's limits: it cannot say which tables GraphQL calls read, and it sees nothing from before its window.
+In the release request, tell the owner the pre-check's limits: it cannot say which tables GraphQL calls read or who sent the Data API statements, and it sees nothing from before its window.
 
 These rows carry the plan's assumptions and must read as shown:
 
@@ -145,15 +163,16 @@ These rows carry the plan's assumptions and must read as shown:
 - every `table` row: `owner postgres, RLS on, 0 polic(ies), 0 trigger(s), columns match`;
 - `foreign keys inside the eight | 8`;
 - `grantees besides the owner and the Data API roles | none`;
-- `statement statistics`: `other roles readable: yes, hidden statements 0`; the reset time at least 7 days back; `evicted entries (dealloc) 0`;
-- `roles that ran statements on them` lists `postgres` with statements, and `statements on them by the owner` is above 0. This is the evidence that the app connects as the owner;
-- `Data API statements | 0` and `GraphQL statements by Data API roles | 0`;
+- `statement statistics`: `other roles readable: yes, hidden statements 0`; the reset time at least 7 days back and `evicted entries (dealloc) 0`, each unless the owner accepted that limit under WARN;
+- `roles that ran statements on them` lists `postgres` with statements, and `statements on them by the owner` is above 0. Under `track top`, this is the evidence that the app connects as the owner;
+- `Data API statements | 0`, unless the owner accepted the Data API reads under WARN. Then `Data API statements, what they did` lists only `anon` and `authenticated` under `roles` and reads `writes or locks 0`, `beyond PostgREST's one a call: 0`, `table or index pages read 0` and `WAL records 0`; and `Data API roles and row level security` reads `both held back by RLS: yes; RLS off on none`;
+- `GraphQL statements by Data API roles | 0`, unless the owner accepted that limit under WARN;
 - `same names elsewhere | none` (a same-named table elsewhere no longer counts as traffic, but the move's checks treat any object with these names outside `public` as a question to answer first);
 - `schema app_upvoteme | does not exist yet`;
 - `Account providers`: `other 0`;
 - `lock settings`: `deadlock_timeout` (1s by default).
 
-**A STOP that waiting cannot clear.** Examples: an "other" provider, a missing statistics role, Data API statements, a same-named object that turns out to matter, or anything the plan did not foresee. Stop the release, and take the output back to Builder and Reviewer. Never edit a check on release day: the five files are pinned by sha256 at step 1, and a changed file is a new review.
+**A STOP that waiting cannot clear.** Examples: an "other" provider, a missing statistics role, Data API statements other than reads that got nothing, a same-named object that turns out to matter, or anything the plan did not foresee. Stop the release, and take the output back to Builder and Reviewer. Never edit a check on release day: the five files are pinned by sha256 at step 1, and a changed file is a new review.
 
 **RC2, a give-up twice in a row.** If `migrate.sql` or `rollback.sql` gives up with "10 tries" twice in a row, stop re-running. Each run costs an approval and about 10 s of pauses. Something holds a lock on the eight for seconds: a long query, a backup, or a session left open. The read-only files end their own sessions after 5 s idle, so it is not them. Ask the owner to look at the dashboard's active connections (or run the pre-check, whose "connections now" row lists them) before trying again.
 
@@ -196,13 +215,23 @@ Tested on a throwaway local PostgreSQL 16 shaped like the Supabase project:
 - `precheck.sql` gives WARN with one limit only: "statistics cover 0 day(s) ...; 7 wanted", since local statistics are minutes old. GO itself (a week of statistics) cannot be shown locally. `same names elsewhere | none` and `schema app_upvoteme | does not exist yet` are as expected.
 - `precheck.sql` says STOP:
   - right after a statistics reset ("no statement on the eight by postgres recorded since ...");
-  - after `anon` read `public."Topic"` ("1 Data API statement(s)");
+  - after `anon` ran `count(*)` on `public."Topic"`: "1 Data API statement(s) used them (1 row(s) returned)", since `count(*)` returns a row even when it sees none;
   - without `pg_read_all_stats` ("could not read"; "cannot read other roles' statements").
 
   It goes back to the window-only WARN once the app has run and the role is back.
 - `precheck.sql` does not count an `anon` read of another schema's `wcv."Session"` (Data API statements 0, the table listed under "same names elsewhere").
 - `precheck.sql` says WARN for one `anon` GraphQL call ("1 GraphQL statement(s) by Data API roles").
+- Data API statements on the eight, each set after a statistics reset and the app's traffic (4 December 2026):
+  - WARN, "2 Data API read(s) by anon or authenticated that read no table or index page ...", for a plain `select *` as `anon` (0 rows) and a read in PostgREST's form as `authenticated` (1 row, the JSON body), with 0 pages read and 0 WAL records;
+  - STOP, "1 table or index page(s) read; 2 row(s) returned", when `anon` then read `Topic`'s rows while its row level security was off (on again before the check);
+  - STOP, "4 table or index page(s) read", for the same in PostgREST's form, whose row count is still one;
+  - STOP, "1 with a write or lock keyword", for an `anon` `update` that changed no row and wrote no WAL;
+  - STOP, "1 by service_role or authenticator ...", for a `service_role` read that returned no row and read no page;
+  - STOP, "RLS off on Session", for an `anon` read that got nothing while `Session`'s row level security was off at the time of the check.
 - By hand, on the same cluster restarted with `pg_stat_statements.max = 100`, 300 distinct statements evicted 24 entries. The pre-check then said WARN, "24 statement entr(ies) evicted since the reset", and the owner's statements on the eight had dropped from 27 to 3. That is the case the WARN exists for.
+- By hand, on a copy of the test database (4 December 2026):
+  - PostgreSQL 17's `stats_since`, simulated by a view that adds the column: the row "Data API statements, what they did" ends "entries first recorded <time> to <time>", and the verdict is the same WARN;
+  - with `pg_stat_statements.track_planning = on`, the same two reads that got nothing counted 165 pages, which are planning's catalog reads. The pre-check said STOP, "(165 table or index page(s) read, planning's included (track_planning on))". If production has `track_planning` on, Data API reads can never be this WARN; the row shows the setting.
 - `migrate.sql` refuses, changes nothing, and names the problem in 93 to 136 characters, when:
   - a function elsewhere names a table;
   - another app's table has a foreign key to `User`;
@@ -233,7 +262,8 @@ Separately, the production build of this branch ran against the moved tables and
 Not tested:
 
 - production, which nobody in this workflow can read;
-- PostgreSQL 17, which production runs (local is 16), including MAINTAIN, which the checks cover by reading `relacl` rather than a list of privileges;
+- PostgreSQL 17, which production runs (local is 16), including MAINTAIN, which the checks cover by reading `relacl` rather than a list of privileges, and `stats_since`, only simulated;
+- PostgREST itself. The pre-check knows its form (`WITH pgrst_source AS (...) ... _postgrest_t`) from its known behaviour, and the test sends that form by hand. A request in another form counts as a plain statement, whose one row is a STOP (fail safe);
 - the Supabase Management API itself. `as-runner.mjs` sends each file the way `runFile` does, but which role the API runs as, and that it returns the last statement's rows, only the first real run (the read-only pre-check) shows;
 - real traffic: the local load is far heavier than UpvoteMe's, but it is not production's mix;
 - Supavisor;
