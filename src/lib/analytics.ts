@@ -18,7 +18,7 @@
 export const ANALYTICS_APP = "upvoteme";
 export const HW_LOADER_SRC = "/hw-loader.js";
 export const HW_EVENTS_SRC = "/hw-events.js";
-export const HW_EVENTS_SHA256 = "d2833162b9f18f9f2fdb36dbd62440c13ee26c6600200d8e55ad32b907f00633";
+export const HW_EVENTS_SHA256 = "60a5d0f1b298e7e2d9f2d64108bdc6a4543488d6abb60d5f3cb6506d20eba9ff";
 
 /**
  * Topic (/t/<code>) and admin (/a/<adminCode>) addresses are the access code.
