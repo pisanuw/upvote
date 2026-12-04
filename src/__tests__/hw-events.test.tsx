@@ -135,7 +135,7 @@ afterEach(() => {
 describe("hw-events.js", () => {
   it("is the platform's script, byte for byte", () => {
     expect(createHash("sha256").update(SCRIPT).digest("hex")).toBe(HW_EVENTS_SHA256);
-    expect(HW_EVENTS_SHA256).toBe("d2833162b9f18f9f2fdb36dbd62440c13ee26c6600200d8e55ad32b907f00633");
+    expect(HW_EVENTS_SHA256).toBe("60a5d0f1b298e7e2d9f2d64108bdc6a4543488d6abb60d5f3cb6506d20eba9ff");
   });
 
   it("uses the app's hintwise.org subdomain as its slug and masks topic and admin codes", () => {
@@ -150,9 +150,10 @@ describe("hw-events.js", () => {
       ["/t/abcd12ef", "/t/:id"],
       ["/a/RHxtrCXLGyyrOooh", "/a/:id"],
       ["/a/dVKAtQG1KYYfWxNf", "/a/:id"],
-      // A second guard: no page answers upper-case prefixes.
-      ["/T/abcdefgh", "/T/:id"],
-      ["/A/RHxtrCXLGyyrOooh", "/A/:id"],
+      // No page answers upper-case prefixes. The script matches a prefix in any
+      // case and sends it as the first listed form of the same length.
+      ["/T/abcdefgh", "/t/:id"],
+      ["/A/RHxtrCXLGyyrOooh", "/a/:id"],
       ["/t/x", "/t/:id"],
       ["/a/x", "/a/:id"],
       ["/signin", "/signin"],
