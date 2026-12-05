@@ -68,3 +68,7 @@ Format: `YYYY-MM-DD [type] description` (max 200 chars). Types: decision, plan, 
 2026-11-26 [code] Analytics: in-app targets are canonical too (safeCallbackUrl collapses //, else /; one rule in src/lib/canonical-path.ts, checked against the loader).
 2026-12-03 [code] hw-events.js is the platform copy sha256 60a5d0f1: canonical path before data-mask, any-case masks, so /T/ /A/ go out as /t/:id /a/:id; hw-loader.js unchanged, still needed.
 2026-12-03 [code] cross-spawn 7.0.6 to 7.1.2 by an npm override (GHSA-ghv9-86vm-4v8m, via prisma > @prisma/dev > foreground-child); npm audit --omit=dev 1 to 0.
+2026-12-03 [plan] Schema move to app_upvoteme planned: SQL to check, move, recheck, clean up and roll back; Prisma @@schema; docs/schema-move.md. Released only on the owner's yes.
+2026-12-03 [plan] Schema move after review: locks first (child first, 800 ms a try, 10 tries), lock-free re-run, pre-check STOP/WARN on missing evidence, 5 s idle timeout, result rows.
+2026-12-04 [plan] Schema move pre-check: Data API reads by anon or authenticated that read no page, no row beyond PostgREST's one, no write, no WAL are a WARN; the rest stays STOP.
+2026-12-05 [code] Schema move local-test seed.sql: bucket 'test-bucket', not the production name Netlify's secret scan flags (#12's deploy preview); the five pinned SQL files unchanged.

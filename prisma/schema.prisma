@@ -3,8 +3,12 @@ generator client {
   engineType = "library"
 }
 
+// Every table lives in UpvoteMe's own schema, app_upvoteme, on the shared
+// HintWise Supabase project (docs/schema-move.md). Listing only that schema
+// also keeps `prisma db push` away from the other apps' tables in public.
 datasource db {
   provider = "postgresql"
+  schemas  = ["app_upvoteme"]
 }
 
 model Topic {
@@ -21,6 +25,8 @@ model Topic {
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
   comments               Comment[]
+
+  @@schema("app_upvoteme")
 }
 
 model Comment {
@@ -39,6 +45,7 @@ model Comment {
 
   @@index([topicId, createdAt])
   @@index([parentId])
+  @@schema("app_upvoteme")
 }
 
 model Vote {
@@ -54,6 +61,7 @@ model Vote {
 
   @@unique([commentId, voterKey])
   @@index([voterUserId])
+  @@schema("app_upvoteme")
 }
 
 model Attachment {
@@ -68,6 +76,7 @@ model Attachment {
   createdAt    DateTime @default(now())
 
   @@index([commentId])
+  @@schema("app_upvoteme")
 }
 
 model User {
@@ -80,6 +89,8 @@ model User {
   sessions      Session[]
   votes         Vote[]
   adminTopics   Topic[]   @relation("AdminOwner")
+
+  @@schema("app_upvoteme")
 }
 
 model Account {
@@ -98,6 +109,7 @@ model Account {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@id([provider, providerAccountId])
+  @@schema("app_upvoteme")
 }
 
 model Session {
@@ -105,6 +117,8 @@ model Session {
   userId       String
   expires      DateTime
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@schema("app_upvoteme")
 }
 
 model VerificationToken {
@@ -113,4 +127,5 @@ model VerificationToken {
   expires    DateTime
 
   @@unique([identifier, token])
+  @@schema("app_upvoteme")
 }
