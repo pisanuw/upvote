@@ -64,5 +64,5 @@ insert into public."Vote" (id, "commentId", "voterKey", "voterUserId", value, "u
   ('v5', 'c4', 'k1', 'u1', 1, now()),
   ('v6', 'c5', 'k4', null, 1, now());
 insert into public."Attachment" (id, "commentId", "fileName", "mimeType", "sizeBytes", "storageBucket", "storagePath") values
-  ('a1', 'c1', 'menu.pdf', 'application/pdf', 1200, 'upvoteme-files', 't1/c1/menu.pdf'),
-  ('a2', 'c4', 'notes.txt', 'text/plain', 300, 'upvoteme-files', 't2/c4/notes.txt');
+  ('a1', 'c1', 'menu.pdf', 'application/pdf', 1200, 'test-bucket', 't1/c1/menu.pdf'),
+  ('a2', 'c4', 'notes.txt', 'text/plain', 300, 'test-bucket', 't2/c4/notes.txt');

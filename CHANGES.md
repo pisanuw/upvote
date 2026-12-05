@@ -71,3 +71,4 @@ Format: `YYYY-MM-DD [type] description` (max 200 chars). Types: decision, plan, 
 2026-12-03 [plan] Schema move to app_upvoteme planned: SQL to check, move, recheck, clean up and roll back; Prisma @@schema; docs/schema-move.md. Released only on the owner's yes.
 2026-12-03 [plan] Schema move after review: locks first (child first, 800 ms a try, 10 tries), lock-free re-run, pre-check STOP/WARN on missing evidence, 5 s idle timeout, result rows.
 2026-12-04 [plan] Schema move pre-check: Data API reads by anon or authenticated that read no page, no row beyond PostgREST's one, no write, no WAL are a WARN; the rest stays STOP.
+2026-12-05 [code] Schema move local-test seed.sql: bucket 'test-bucket', not the production name Netlify's secret scan flags (#12's deploy preview); the five pinned SQL files unchanged.
