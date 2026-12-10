@@ -1,8 +1,14 @@
 # Moving UpvoteMe's tables to `app_upvoteme`
 
-Status: planned on 3 December 2026, not released. Releasing it is a migration on production data and a deploy (T3): it needs the owner's yes, and PManager runs it.
+Status: **done** (planned on 3 December 2026, released 4 to 6 December on the owner's yes). The eight tables are in `app_upvoteme`, and nothing of UpvoteMe's is left in `public`:
 
-On 4 December the first production pre-check (Supabase admin run 47288489526) said STOP: 8 Data API statements by `anon`, 8 calls, since 1 September; every other row read as this plan expects. Nothing changed. The pre-check now tells Data API reads that got nothing (a WARN the owner may accept) from any other Data API traffic (still a STOP), and prints what the statements did, as counts. The changed `precheck.sql` needs a review, a new sha256 pin and a new copy into claude-built-apps (step 1) before step 2 runs again; the other four files are unchanged.
+- 4 December: `migrate.sql` moved the eight tables and left the views (Supabase admin run 47359189647; locks in 4 ms on the first try; row counts equal to the pre-check's).
+- 5 December: the app version that names `app_upvoteme` was merged (#12, 4641268, 19:06Z) and published.
+- 6 December: `cleanup.sql` dropped the eight views (run 47615619163), and the post-check after it passed (run 47615753407).
+
+So old deploys (earlier Deploy Previews, earlier production deploys), which name `public."Topic"` and so on, no longer reach the database. Of the rollback cases below, only "After cleanup" still applies. The sections below are the plan as it was released, kept for the record and for a rollback.
+
+On 4 December the first production pre-check (Supabase admin run 47288489526) said STOP: 8 Data API statements by `anon`, 8 calls, since 1 September; every other row read as this plan expects. Nothing changed. The pre-check was then changed to tell Data API reads that got nothing (a WARN the owner may accept) from any other Data API traffic (still a STOP), and to print what the statements did, as counts. The changed `precheck.sql` was reviewed, pinned and copied into claude-built-apps; the second pre-check gave WARN, which the owner accepted before step 3.
 
 ## Why
 
@@ -178,6 +184,8 @@ These rows carry the plan's assumptions and must read as shown:
 
 ## Rollback
 
+Since 6 December only the case "After cleanup" applies. The one-off files are no longer runnable from claude-built-apps: pisanuw/claude-built-apps#61 removes `precheck.sql`, `migrate.sql`, `cleanup.sql` and `rollback.sql` from `platform/supabase/ops/upvoteme-schema-move/` (only the read-only `postcheck.sql` stays), because `rollback.sql` alone would now take the site down. A rollback starts from a reviewed copy of the files in this folder with new sha256 pins, as the move did. Before relying on "no gap": `migrate.sql` refuses when any function in the database has a quoted `"User"` or `"Session"` in its text (its dependency test matches any schema), and `rollback.sql` can wait about twice its 800 ms budget on a try while the views are present (it locks each view, which also locks its table, then the table); fix both in the copy first.
+
 `rollback.sql` drops the move's views if they are there and moves the eight tables back to `public` (again `SET SCHEMA`, no copy). It drops `app_upvoteme` if it is then empty. Like `migrate.sql`, it takes its locks first, child tables first and each view before its table, within 800 ms a try, up to 10 tries.
 
 Row level security stays on. The tables keep only their owner's grants: the grants `anon`, `authenticated` and `service_role` had before are not restored, because the app never used them and, with deny-all row level security, they returned no rows. A second run changes nothing. Its first row reads `result | moved 8 table(s) back to public (...); dropped N view(s); schema app_upvoteme dropped`.
@@ -188,7 +196,7 @@ Row level security stays on. The tables keep only their owner's grants: the gran
 
 ## Afterwards
 
-- `npm run prisma:push` now touches `app_upvoteme` only. Prisma creates new tables with row level security off, so a change that adds a table also adds it to `prisma/migrations/manual/enable_rls.sql` and runs that file in the same release.
+- `npm run prisma:push` now touches `app_upvoteme` only. Prisma creates new tables with row level security off, so a change that adds a table also adds it to `prisma/migrations/manual/enable_rls.sql` and runs that file in the same release. `src/__tests__/enable-rls.test.ts` fails when a model in `prisma/schema.prisma` has no row level security statement or no revoke in `enable_rls.sql`. Run `postcheck.sql` after any schema change too: it reports a table without row level security.
 - Never run `expose-schema app_upvoteme`. The app does not use the Data API.
 - The platform's account deletion (`platform.delete_hintwise_data`) acts on columns in `app_%` schemas that have a foreign key to `auth.users`. UpvoteMe has none (its users are NextAuth users), so the move changes nothing there.
 
