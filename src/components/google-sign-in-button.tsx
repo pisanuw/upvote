@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { googleGMarkup } from "@/lib/google-g";
 
 /**
@@ -37,15 +38,25 @@ export function GoogleSignInButton({
   text = "Continue with Google",
   compact = false,
   fullWidth = false,
+  idScope = "",
   onClick,
 }: {
   text?: GoogleButtonText;
   compact?: boolean;
   /** Fill the width, for a column of sign-in options. */
   fullWidth?: boolean;
+  /**
+   * Put before this button's ids. A Suspense fallback and the content that
+   * replaces it get the same useId, and the server sends both in one page,
+   * so a button in a fallback needs a scope of its own (nav-bar-client.tsx).
+   */
+  idScope?: string;
   onClick: () => void;
 }) {
   const className = compact ? `${SIGN_IN_BUTTON_CLASS} ${COMPACT_BUTTON_CLASS}` : SIGN_IN_BUTTON_CLASS;
+  // Each button's G gets its own ids (src/lib/google-g.ts); useId is the same
+  // on the server and in the browser, so the markup hydrates unchanged.
+  const gId = `${idScope}${useId()}`;
   return (
     <button
       type="button"
@@ -54,8 +65,8 @@ export function GoogleSignInButton({
     >
       <span
         className={`${compact ? "sm:mr-[10px]" : "mr-[10px]"} inline-flex h-5 w-5 flex-none`}
-        // A constant: Google's asset, embedded at build time (src/lib/google-g.ts).
-        dangerouslySetInnerHTML={{ __html: googleGMarkup() }}
+        // Google's asset, embedded at build time, with this button's ids (src/lib/google-g.ts).
+        dangerouslySetInnerHTML={{ __html: googleGMarkup(gId) }}
       />
       <span className={compact ? COMPACT_TEXT_CLASS : undefined}>{text}</span>
     </button>
