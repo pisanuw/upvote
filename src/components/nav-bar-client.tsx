@@ -208,14 +208,23 @@ export function emailSignInHref(pathname: string | null, search = ""): string {
   return pathname === "/signin" ? `#${EMAIL_INPUT_ID}` : signInHref(currentPageCallbackUrl(pathname, search));
 }
 
-/** Both top-bar buttons return to the current page (src/lib/callback-url.ts). */
-function SignInButtons({ search }: { search: string }) {
+/**
+ * Both top-bar buttons return to the current page (src/lib/callback-url.ts).
+ * `idScope` keeps the Suspense fallback's Google G from sharing ids with the
+ * copy that replaces it (GoogleSignInButton).
+ */
+function SignInButtons({ search, idScope = "" }: { search: string; idScope?: string }) {
   const pathname = usePathname();
   const onSignInPage = pathname === "/signin";
   const callbackUrl = currentPageCallbackUrl(pathname, search);
   return (
     <div className="flex items-center gap-2">
-      <GoogleSignInButton text="Sign in with Google" compact onClick={() => signInWithGoogle(callbackUrl)} />
+      <GoogleSignInButton
+        text="Sign in with Google"
+        compact
+        idScope={idScope}
+        onClick={() => signInWithGoogle(callbackUrl)}
+      />
       <Link
         href={emailSignInHref(pathname, search)}
         onClick={onSignInPage ? () => focusSignInField() : undefined}
@@ -242,7 +251,7 @@ export function NavBarClient({ user }: { user: UserInfo | null }) {
     // Every route is rendered per request (the layout reads the session), so
     // this does not suspend today; the boundary keeps a future static page
     // building, with buttons that return to the path alone.
-    <Suspense fallback={<SignInButtons search="" />}>
+    <Suspense fallback={<SignInButtons search="" idScope="fallback" />}>
       <SignInButtonsWithQuery />
     </Suspense>
   );

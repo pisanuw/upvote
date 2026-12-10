@@ -21,6 +21,65 @@ describe("Google's G", () => {
   });
 });
 
+const ids = (html: string) => [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
+const refs = (html: string) => [...html.matchAll(/url\(#([^)]+)\)/g)].map((m) => m[1]);
+const svgs = (html: string) => html.match(/<svg[\s\S]*?<\/svg>/g) ?? [];
+
+describe("Google's G with its own ids (HTML validation, group 3)", () => {
+  it("the asset has 9 fixed ids, each referenced by url(#...)", () => {
+    const m = googleGMarkup();
+    expect(ids(m)).toHaveLength(9);
+    expect(new Set(refs(m))).toEqual(new Set(ids(m)));
+  });
+
+  it("with a prefix, every id and every reference starts with it, and nothing else changes", () => {
+    const m = googleGMarkup("_R_1_");
+    expect(ids(m).every((id) => id.startsWith("_R_1_"))).toBe(true);
+    expect(new Set(refs(m))).toEqual(new Set(ids(m)));
+    expect(m.replaceAll("_R_1_", "")).toBe(googleGMarkup());
+  });
+
+  it("leaves characters that do not belong in an id out of the prefix", () => {
+    const m = googleGMarkup(":r1: «x»");
+    expect(ids(m).every((id) => id.startsWith("r1x"))).toBe(true);
+    expect(googleGMarkup("::")).toBe(googleGMarkup());
+  });
+
+  it("three buttons on one page: 27 ids, all different, and each G points only at its own", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        "div",
+        null,
+        createElement(GoogleSignInButton, { text: "Sign in with Google", compact: true, onClick: noop }),
+        createElement(GoogleSignInButton, { onClick: noop }),
+        createElement(GoogleSignInButton, { fullWidth: true, onClick: noop }),
+      ),
+    );
+    const all = ids(html);
+    expect(all).toHaveLength(27);
+    expect(new Set(all).size).toBe(27);
+    const drawn = svgs(html);
+    expect(drawn).toHaveLength(3);
+    for (const svg of drawn) {
+      expect(new Set(refs(svg))).toEqual(new Set(ids(svg)));
+    }
+  });
+
+  it("the sign-in panel and a menu-bar button do not share an id", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        "div",
+        null,
+        createElement(GoogleSignInButton, { text: "Sign in with Google", compact: true, onClick: noop }),
+        createElement(SignInPanel, { isSignedIn: false }),
+      ),
+    );
+    const all = ids(html).filter((id) => /1298_12516/.test(id));
+    expect(all).toHaveLength(18);
+    expect(new Set(all).size).toBe(18);
+  });
+});
+
 describe("GoogleSignInButton", () => {
   it("uses Google's text and light theme", () => {
     const html = renderToStaticMarkup(createElement(GoogleSignInButton, { onClick: noop }));
