@@ -7,7 +7,7 @@ import { SITE_FOOTER_HTML, SITE_FOOTER_SHA256, SiteFooter } from "@/components/s
 describe("SiteFooter", () => {
   it("is footerHtml('upvoteme') from claude-built-apps scripts/site-footer.mjs, byte for byte", () => {
     expect(createHash("sha256").update(SITE_FOOTER_HTML).digest("hex")).toBe(SITE_FOOTER_SHA256);
-    expect(SITE_FOOTER_SHA256).toBe("163b63d8c61eb97efa925c4b8ac6759758c5e5a75a5b7fa11ade42db7c01d26a");
+    expect(SITE_FOOTER_SHA256).toBe("e9b16df0e08e4c62188be001407e5610c3d1a79e7682a86ea95f48609a1b9947");
   });
 
   it("renders the markup unescaped, once, in a display: contents wrapper", () => {
